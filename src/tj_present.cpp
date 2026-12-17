@@ -27,20 +27,39 @@
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
-#include <windows.h>
+#include "tj_platform.h"
+#ifndef _WIN32
+#include <dlfcn.h>
+#include <unistd.h>
+#endif
+#ifdef _WIN32
 #include <mmsystem.h>
+#endif
 #include "tj_vblank_cadence.h"
 #include "tj_vblank_source.h"
 
 #include "ppu_context.h"
 #include "sys_ppu_thread.h"
 #include "guest_world_rendezvous.h"
+#ifdef TJ_ENABLE_VULKAN_BRIDGE
+#include "rsx_vk_bridge.h"
+#include "rsx_gcm_tap.h"
+#endif
 
 extern "C" uint32_t tj_resolve_host_rip(uintptr_t rip, uintptr_t* out_offset);
 extern "C" HANDLE tj_frame_prof_main_thread(void);
-extern "C" volatile long g_rsx_survival_trace_armed;
+/* LONG: 32-bit on every platform, matching the runtime definition. An LP64
+ * `long` here would make every access an 8-byte read of a 4-byte object. */
+extern "C" volatile LONG g_rsx_survival_trace_armed;
+#ifndef _WIN32
+/* The D3D12 implementation owns this symbol on Windows. Keep the same
+ * C linkage and 32-bit storage when that backend is absent. */
+static_assert(sizeof(LONG) == 4, "shared trace flags require 32-bit LONG");
+extern "C" { volatile LONG g_rsx_survival_trace_armed = 0; }
+#endif
 extern "C" void* cellGcm_fifo_kick_event(void);
 static HANDLE g_tj_present_thread = NULL;
+static HANDLE g_tj_present_ready = NULL;
 static int g_tj_fifo_kick_wait_requested = 0;
 
 /* TJ_FIFO_KICK_WAIT=1 opts into the shared process-owned GCM dry-queue event.
@@ -164,8 +183,8 @@ int cellGcm_flip_consumed_ticket_snapshot(tj_gcm_flip_ticket* out_ticket);
 unsigned int cellGcmGetCurrentDisplayBufferId(void);
 void spu_taskset_signal_snapshot(FILE* out);
 void spu_completion_atomic_history_snapshot(FILE* out, uint32_t completion_ea);
-extern volatile long g_tj_survival_scene_ready;
-extern volatile long g_tj_last_task_manager_ea;
+extern volatile LONG g_tj_survival_scene_ready;      /* tj_crt_overrides.cpp */
+extern volatile LONG g_tj_last_task_manager_ea;      /* tj_crt_overrides.cpp */
 extern volatile long g_tj_jobguard_stage[64];
 extern volatile unsigned int g_tj_jobguard_guard[64];
 extern volatile unsigned int g_tj_jobguard_old[64];
@@ -173,6 +192,7 @@ extern volatile unsigned int g_tj_jobguard_zero[64];
 extern volatile unsigned int g_tj_jobguard_chain[64];
 }
 
+#ifdef _WIN32
 static uint64_t tj_thread_cpu_us(HANDLE thread)
 {
     FILETIME created, exited, kernel, user;
@@ -202,6 +222,23 @@ static const char* tj_rip_module(uintptr_t rip, char* name, size_t size,
     const char* slash = strrchr(name, '\\');
     return slash ? slash + 1 : name;
 }
+#else
+/* POSIX: dladdr names the ELF object containing a host RIP. */
+static const char* tj_rip_module(uintptr_t rip, char* name, size_t size,
+                                uintptr_t* out_base = nullptr)
+{
+    if (out_base) *out_base = 0;
+    Dl_info info{};
+    if (!dladdr(reinterpret_cast<void*>(rip), &info) || !info.dli_fname) {
+        snprintf(name, size, "unknown");
+        return name;
+    }
+    if (out_base) *out_base = reinterpret_cast<uintptr_t>(info.dli_fbase);
+    snprintf(name, size, "%s", info.dli_fname);
+    const char* slash = strrchr(name, '/');
+    return slash ? slash + 1 : name;
+}
+#endif
 
 /* TJ_THREADS=1: every 2 s, briefly suspend each selected PPU host thread and
  * report its exact host RIP, resolved lifted guest function, live guest
@@ -212,6 +249,14 @@ static void tj_dump_threads(void)
     static int on = -1;
     if (on < 0) on = getenv("TJ_THREADS") ? 1 : 0;
     if (!on) return;
+#ifndef _WIN32
+    /* Requires suspending live host threads and reading their register
+     * context; the POSIX platform layer deliberately has no such facility. */
+    fprintf(stderr, "[threads] TJ_THREADS is unsupported on this platform "
+                    "(no host-thread context sampling); disabled\n");
+    on = 0;
+    return;
+#else
 
     static ULONGLONG next = 0;
     ULONGLONG now = GetTickCount64();
@@ -289,6 +334,7 @@ static void tj_dump_threads(void)
                 g_tj_jobguard_chain[trace_slot]);
         if (thread) CloseHandle(thread);
     }
+#endif /* _WIN32 */
 }
 
 /* TJ_FRAME_PROF=1 enables an opt-in, low-rate sampling profiler after the
@@ -455,6 +501,10 @@ static void tj_frame_prof_sample_thread(tj_frame_prof_state& state, HANDLE threa
                                         ULONGLONG now)
 {
     if (!thread) return;
+#ifndef _WIN32
+    /* Unreachable: tj_start_frame_prof_thread refuses on POSIX. */
+    (void)state; (void)ppu_tid; (void)cpu_slot; (void)now;
+#else
     DWORD host_tid = GetThreadId(thread);
     CONTEXT context = {};
     context.ContextFlags = CONTEXT_CONTROL;
@@ -484,6 +534,7 @@ static void tj_frame_prof_sample_thread(tj_frame_prof_state& state, HANDLE threa
     uint32_t guest = sampled ? tj_resolve_host_rip((uintptr_t)context.Rip, &offset) : 0;
     tj_frame_prof_record(state, sampled, guest, ppu_tid, host_tid,
                          sampled ? (uintptr_t)context.Rip : 0, cpu_delta);
+#endif /* _WIN32 */
 }
 
 static const char* tj_frame_prof_role(uint32_t ppu_tid)
@@ -633,10 +684,12 @@ static void tj_frame_prof_tick(void)
                                         TJ_FRAME_PROF_RENDERER_TID,
                                         TJ_FRAME_PROF_RENDERER_SLOT, now);
             for (unsigned tid = 2; tid <= PPU_THREAD_MAX; ++tid) {
+#ifdef _WIN32
                 HANDLE copy = ppu_thread_duplicate_live_worker(tid);
                 tj_frame_prof_sample_thread(state, copy, tid,
                                             tid - 1, now);
                 if (copy) CloseHandle(copy);
+#endif
             }
         }
     }
@@ -687,6 +740,13 @@ static DWORD WINAPI tj_frame_prof_worker(LPVOID)
 static void tj_start_frame_prof_thread(void)
 {
     if (!getenv("TJ_FRAME_PROF") || s_tj_frame_prof_thread) return;
+#ifndef _WIN32
+    /* The sampler suspends host threads to read their RIP; not available on
+     * POSIX. Refuse visibly rather than emit empty profiles. */
+    fprintf(stderr, "[TJ-FRAME-PROF] TJ_FRAME_PROF is unsupported on this "
+                    "platform (no host-thread context sampling); disabled\n");
+    return;
+#endif
     s_tj_frame_prof_stop_event = CreateEventW(NULL, TRUE, FALSE, NULL);
     if (!s_tj_frame_prof_stop_event) {
         fprintf(stderr, "[TJ-FRAME-PROF] sampler event creation failed (%lu)\n", GetLastError());
@@ -1275,6 +1335,11 @@ static void tj_flip_timeline_dump(void)
 static int tj_present_complete_ticket(const tj_gcm_flip_ticket* ticket)
 {
     int completed = cellGcm_complete_flip_ticket(ticket);
+    static const bool trace = getenv("TJ_GCM_LABEL_TRACE") != nullptr;
+    static unsigned reports = 0;
+    if (trace && reports++ < 8)
+        fprintf(stderr, "[TJ-FLIP-COMPLETE] generation=%llu buffer=%u accepted=%d\n",
+                (unsigned long long)ticket->generation, ticket->buffer_id, completed);
     if (completed) tj_flip_timeline_complete(*ticket);
     else tj_flip_timeline_reject_completion(*ticket);
     return completed;
@@ -1477,8 +1542,66 @@ static void tj_present_phase_trace(char* out, size_t size)
     p.held = p.immediate = p.forced = p.hold_sum = p.hold_max = 0;
 }
 
+/* TJ_HEADLESS=1 (opt-in diagnostic null presenter), only when the renderer
+ * backend failed to initialize. The presenter keeps every guest-visible
+ * contract it owns: nominal 60-Hz vblank ticks, CPU FIFO drains in order
+ * (labels, semaphores, references, user interrupts), and flip tickets taken
+ * and completed at the same tick boundaries as with a window. It records no
+ * GPU work and presents nothing, so guest reads of GPU-produced pixels
+ * (render targets, readbacks) see memory that was never rendered. Never a
+ * rendering result; never enabled implicitly. */
+static int s_tj_headless;
+static uint64_t s_tj_headless_flips;
+static int s_tj_vulkan;
+static int s_tj_renderer_failed;
+
+static int tj_renderer_pump_messages()
+{
+#ifdef TJ_ENABLE_VULKAN_BRIDGE
+    if (s_tj_vulkan) return rsx_vkb_pump_messages();
+#endif
+    return rsx_d3d12_backend_pump_messages();
+}
+
+static int tj_headless_requested(void)
+{
+    const char* value = getenv("TJ_HEADLESS");
+    return value && strcmp(value, "1") == 0;
+}
+
+#ifdef TJ_ENABLE_VULKAN_BRIDGE
+/* Optional diagnostic snapshot, after the backend has closed its dump and
+ * before this presenter can overwrite it with another named scanout. */
+static void tj_capture_first_scanout()
+{
+    const char* source = getenv("PS3RECOMP_VK_DUMP");
+    const char* target = getenv("TJ_FIRST_SCANOUT");
+    if (!source || !target || strcmp(source, target) == 0) return;
+    FILE* input = fopen(source, "rb");
+    if (!input) {
+        fprintf(stderr, "[TJ-VULKAN] first scanout dump unavailable: %s\n", source);
+        return;
+    }
+    FILE* output = fopen(target, "wb");
+    if (!output) { fclose(input); return; }
+    char bytes[16384];
+    size_t count;
+    bool good = true;
+    while ((count = fread(bytes, 1, sizeof(bytes), input)) != 0) {
+        if (fwrite(bytes, 1, count, output) != count) { good = false; break; }
+    }
+    good = good && !ferror(input);
+    fclose(input);
+    if (fclose(output) != 0) good = false;
+    if (!good) remove(target);
+    fprintf(stderr, "[TJ-VULKAN] first scanout snapshot %s: %s\n",
+            good ? "saved" : "failed", target);
+}
+#endif
+
 static int tj_present_flip(int vblank, tj_gcm_flip_ticket* awaiting_vblank)
 {
+    if (s_tj_renderer_failed) return 0;
     if (awaiting_vblank->generation) {
         if (!vblank && cellGcm_flip_uses_vsync()) return 0;
         tj_present_complete_ticket(awaiting_vblank);
@@ -1499,11 +1622,57 @@ static int tj_present_flip(int vblank, tj_gcm_flip_ticket* awaiting_vblank)
         s_tj_flip_timeline.enabled ? &publication : nullptr);
     const int phase_hold = tj_present_phase_hold_next(vblank);
     const uint32_t phase_interval = tj_present_phase_interval();
-    if (phase_hold) rsx_d3d12_backend_present_hold_arm(1);
-    if (phase_interval) rsx_d3d12_backend_present_interval_arm(phase_interval);
-    rsx_d3d12_backend_present_buffer(ticket.generation, ticket.buffer_id);
-    if (phase_interval) rsx_d3d12_backend_present_interval_arm(0);
-    if (phase_hold) rsx_d3d12_backend_present_hold_arm(0);
+    if (s_tj_headless) {
+        /* No backend: nothing is presented. Completion below is unchanged. */
+        const uint64_t n = ++s_tj_headless_flips;
+        if (n <= 3 || n % 600 == 0)
+            fprintf(stderr, "[TJ-HEADLESS] flip #%llu generation=%llu buffer=%u "
+                            "(ticket taken without presentation)\n",
+                    (unsigned long long)n, (unsigned long long)ticket.generation,
+                    (unsigned)ticket.buffer_id);
+    }
+#ifdef TJ_ENABLE_VULKAN_BRIDGE
+    else if (s_tj_vulkan) {
+        if (rsx_vkb_present_buffer(ticket.buffer_id) != 0) {
+            s_tj_renderer_failed = 1;
+            rsx_vkb_stats stats = {};
+            rsx_vkb_get_stats(&stats);
+            fprintf(stderr, "[TJ-VULKAN] present failed generation=%llu buffer=%u; ticket remains incomplete\n",
+                    (unsigned long long)ticket.generation, ticket.buffer_id);
+            fprintf(stderr, "[TJ-VULKAN-STATS] event=present_failed methods=%llu guest_programs=%d guest_draws=%u renderer_flips=%llu issued=%llu dropped=%llu prefixes=%llu local_tiles=%llu local_writebacks=%llu depth_clear_writebacks=%llu strict_failures=%llu\n",
+                    (unsigned long long)stats.nv4097_methods,
+                    rsx_vkb_guest_programs(), rsx_vkb_guest_draws(),
+                    (unsigned long long)stats.flips,
+                    (unsigned long long)stats.draws_issued,
+                    (unsigned long long)stats.dropped_draws_total,
+                    (unsigned long long)stats.prefix_completions,
+                    (unsigned long long)stats.local_tile_configs,
+                    (unsigned long long)stats.local_writebacks,
+                    (unsigned long long)stats.depth_clear_writebacks,
+                    (unsigned long long)stats.strict_failures);
+            return 0;
+        }
+        rsx_vkb_stats stats = {};
+        rsx_vkb_get_stats(&stats);
+        if (stats.flips == 1) tj_capture_first_scanout();
+        if (ticket.generation <= 3)
+            fprintf(stderr, "[TJ-VULKAN] present succeeded generation=%llu buffer=%u guest_draws=%u issued=%llu dropped=%llu strict_failures=%llu prefixes=%llu local_tiles=%llu depth_clear_writebacks=%llu\n",
+                    (unsigned long long)ticket.generation, ticket.buffer_id,
+                    rsx_vkb_guest_draws(), (unsigned long long)stats.draws_issued,
+                    (unsigned long long)stats.dropped_draws_total,
+                    (unsigned long long)stats.strict_failures,
+                    (unsigned long long)stats.prefix_completions,
+                    (unsigned long long)stats.local_tile_configs,
+                    (unsigned long long)stats.depth_clear_writebacks);
+    }
+#endif
+    else {
+        if (phase_hold) rsx_d3d12_backend_present_hold_arm(1);
+        if (phase_interval) rsx_d3d12_backend_present_interval_arm(phase_interval);
+        rsx_d3d12_backend_present_buffer(ticket.generation, ticket.buffer_id);
+        if (phase_interval) rsx_d3d12_backend_present_interval_arm(0);
+        if (phase_hold) rsx_d3d12_backend_present_hold_arm(0);
+    }
     tj_flip_timeline_present_return();
     if (!vblank && cellGcm_flip_uses_vsync())
         *awaiting_vblank = ticket;
@@ -1758,19 +1927,59 @@ static DWORD WINAPI tj_present_thread(LPVOID kick_event_parameter)
     const int fifo_kick_wait_requested = g_tj_fifo_kick_wait_requested;
     int fifo_kick_wait_active = fifo_kick_event != NULL;
     int fifo_kick_failure_logged = 0;
-    if (!guest_world_register_current("tj-present")) return 0;
+    if (!guest_world_register_current("tj-present")) {
+        if (g_tj_present_ready) SetEvent(g_tj_present_ready);
+        return 0;
+    }
     /* Windows' default ~15.6-ms timer granularity inflates the present
      * thread's Sleep(1), GCM Sleep(1), and SPURS 2-ms timed waits. Request
      * millisecond resolution for this thread's lifetime, then balance it on
      * every normal exit so the process does not retain the global request. */
+#ifdef _WIN32
     const bool timer_period_active = timeBeginPeriod(1) == TIMERR_NOERROR;
+#else
+    /* POSIX sleeps/timed waits already have sub-millisecond resolution. */
+    const bool timer_period_active = false;
+#endif
     const char* title = getenv("PS3_TITLE");
     if (!title || !*title) title = "Tokyo Jungle (ps3recomp)";
 
-    int rsx_ok = (rsx_d3d12_backend_init(1280, 720, title) == 0);
+    int rsx_ok = 0;
+    const char* renderer = getenv("TJ_RENDERER");
+    const bool request_vulkan = renderer && strcmp(renderer, "vulkan") == 0;
+    s_tj_vulkan = 0;
+    s_tj_renderer_failed = 0;
+    if (request_vulkan) {
+#ifdef TJ_ENABLE_VULKAN_BRIDGE
+        rsx_vkb_set_strict(1);
+        rsx_ok = rsx_vkb_init(1280, 720, title) == 0;
+        if (rsx_ok) {
+            s_tj_vulkan = 1;
+            rsx_gcm_set_tap((const rsx_gcm_tap*)rsx_vkb_gcm_tap());
+            fprintf(stderr, "[TJ-VULKAN] strict bridge active; rendered guest frames require observed submissions and successful presentation\n");
+        }
+#else
+        fprintf(stderr, "[TJ-VULKAN] unavailable: build with TJ_ENABLE_VULKAN_BRIDGE=ON\n");
+#endif
+    } else {
+        rsx_ok = rsx_d3d12_backend_init(1280, 720, title) == 0;
+    }
     const int backend_initialized = rsx_ok;
     fprintf(stderr, "[rsx] backend init %s\n",
-            rsx_ok ? "OK -- window open" : "FAILED");
+            rsx_ok ? "OK" : "FAILED");
+    /* Presenter-thread only; set before any flip is taken. */
+    s_tj_headless = !rsx_ok && tj_headless_requested();
+    const int headless = s_tj_headless;
+    if (headless)
+        fprintf(stderr, "[TJ-HEADLESS] diagnostic null presenter: 60-Hz vblank, CPU FIFO "
+                        "drain and flip completion active; NO GPU work is recorded and "
+                        "NO pixels are rendered or presented\n");
+    else if (!rsx_ok)
+        fprintf(stderr, "[rsx] no renderer: FIFO drains and flips are not serviced "
+                        "(set TJ_HEADLESS=1 for the diagnostic null presenter)\n");
+    /* The observer must be installed before guest display-buffer registration
+     * or FIFO publication. Vulkan device creation can take longer than CRT. */
+    if (g_tj_present_ready) SetEvent(g_tj_present_ready);
 
     LARGE_INTEGER vblank_qpc_frequency = {0};
     LARGE_INTEGER vblank_qpc_now = {0};
@@ -1908,7 +2117,7 @@ static DWORD WINAPI tj_present_thread(LPVOID kick_event_parameter)
             /* Consume the completed frame before releasing the guest into its
              * next SetFlip, then advance FIFO/user interrupts after that flip
              * boundary. This preserves the one-deep ticket. */
-            if (rsx_ok && tj_present_flip(1, &awaiting_vblank)) {
+            if ((rsx_ok || headless) && tj_present_flip(1, &awaiting_vblank)) {
                 if (perf_enabled) tj_fifo_perf_mark_present(perf);
                 if (heartbeat_enabled) ++heartbeat_consumed;
                 tj_vblank_trace_present();
@@ -1920,7 +2129,7 @@ static DWORD WINAPI tj_present_thread(LPVOID kick_event_parameter)
                 perf.ticks++;
             }
             segment_begin = perf_enabled ? tj_fifo_perf_now_ns(perf) : 0;
-            if (rsx_ok)
+            if (rsx_ok || headless)
                 tj_flip_timeline_drain();
             if (perf_enabled) {
                 uint64_t elapsed = tj_fifo_perf_elapsed_ns(perf, segment_begin);
@@ -1935,7 +2144,7 @@ static DWORD WINAPI tj_present_thread(LPVOID kick_event_parameter)
              * Timed into the same pump segment as the outer pump, so a modal
              * window loop here shows as pump time, not only as loop-max. */
             segment_begin = perf_enabled ? tj_fifo_perf_now_ns(perf) : 0;
-            if (rsx_ok && rsx_d3d12_backend_pump_messages() != 0)
+            if (rsx_ok && tj_renderer_pump_messages() != 0)
                 rsx_ok = 0;
             if (perf_enabled) {
                 uint64_t elapsed = tj_fifo_perf_elapsed_ns(perf, segment_begin);
@@ -1968,7 +2177,7 @@ static DWORD WINAPI tj_present_thread(LPVOID kick_event_parameter)
                                      elapsed);
         }
 
-        if (rsx_ok) {
+        if (rsx_ok || headless) {
             segment_begin = perf_enabled ? tj_fifo_perf_now_ns(perf) : 0;
             tj_flip_timeline_offtick();
             if (tj_present_flip(0, &awaiting_vblank)) {
@@ -2006,7 +2215,7 @@ static DWORD WINAPI tj_present_thread(LPVOID kick_event_parameter)
                 }
             }
             segment_begin = perf_enabled ? tj_fifo_perf_now_ns(perf) : 0;
-            if (rsx_d3d12_backend_pump_messages() != 0)
+            if (rsx_ok && tj_renderer_pump_messages() != 0)
                 rsx_ok = 0;           /* window closed */
             if (perf_enabled) {
                 uint64_t elapsed = tj_fifo_perf_elapsed_ns(perf, segment_begin);
@@ -2048,14 +2257,29 @@ static DWORD WINAPI tj_present_thread(LPVOID kick_event_parameter)
         fprintf(stderr, "[TJ] process exit after window close (save_busy=%d)\n",
                 cellSaveData_busy());
         fflush(NULL);
+#ifdef _WIN32
         TerminateProcess(GetCurrentProcess(), 0);
+#else
+        _exit(0);   /* same contract: no atexit/static teardown */
+#endif
     }
     if (display_vblank)
         rsx_d3d12_backend_display_vblank_stop();
-    if (backend_initialized)
-        rsx_d3d12_backend_shutdown();
+    if (backend_initialized) {
+#ifdef TJ_ENABLE_VULKAN_BRIDGE
+        if (s_tj_vulkan) {
+            rsx_gcm_set_tap(nullptr);
+            rsx_vkb_shutdown();
+        } else
+#endif
+            rsx_d3d12_backend_shutdown();
+    }
+#ifdef _WIN32
     if (timer_period_active)
         timeEndPeriod(1);
+#else
+    (void)timer_period_active;
+#endif
     guest_world_unregister_current();
     return 0;
 }
@@ -2087,12 +2311,30 @@ extern "C" void tj_start_present_thread(void)
         return;
     }
     InterlockedExchange(&g_tj_present_stop, 0);
+    const char* renderer = getenv("TJ_RENDERER");
+    if (renderer && strcmp(renderer, "vulkan") == 0) {
+        g_tj_present_ready = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+        if (!g_tj_present_ready) {
+            fprintf(stderr, "[TJ] fatal: renderer readiness event creation failed\n");
+            abort();
+        }
+    }
     g_tj_present_thread = CreateThread(NULL, 4u * 1024 * 1024,
                                        tj_present_thread, fifo_kick_event, 0, NULL);
     if (!g_tj_present_thread) {
+        if (g_tj_present_ready) CloseHandle(g_tj_present_ready);
+        g_tj_present_ready = nullptr;
         fprintf(stderr, "[TJ] present thread creation failed (%lu)\n", GetLastError());
         tj_stop_gcm_interrupt_thread();
         return;
+    }
+    if (g_tj_present_ready) {
+        if (WaitForSingleObject(g_tj_present_ready, INFINITE) != WAIT_OBJECT_0) {
+            fprintf(stderr, "[TJ] fatal: renderer readiness wait failed\n");
+            abort();
+        }
+        CloseHandle(g_tj_present_ready);
+        g_tj_present_ready = nullptr;
     }
     tj_start_frame_prof_thread();
     printf("[TJ] present thread started (60 Hz vblank/flip ticker)\n");

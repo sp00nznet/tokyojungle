@@ -287,6 +287,7 @@ add_executable(tokyojungle
     src/tj_pamf_media.cpp
     src/tj_present.cpp
     src/tj_gcm_interrupt.cpp
+    src/tj_input_identity.cpp
     ${TJ_SPU_SOURCES}
     src/gen/ppu_hle_nids.cpp   # generated: NID -> ps3recomp lib handler
     ${PS3RECOMP_PPU_SOURCES}
@@ -305,7 +306,6 @@ endif()
 target_include_directories(tokyojungle PRIVATE
     # Our bridge header and game-specific code
     ${CMAKE_SOURCE_DIR}/src
-    ${CMAKE_SOURCE_DIR}/src/compat   # <dirent.h>/<unistd.h> Win32 shims for ppu_fs.cpp
     # Generated code directory (ppu_recomp.h lives here)
     ${CMAKE_SOURCE_DIR}/generated
     # ps3recomp public headers (ps3emu/*.h)
@@ -320,6 +320,43 @@ target_include_directories(tokyojungle PRIVATE
 target_link_libraries(tokyojungle PRIVATE
     ps3recomp_runtime
 )
+option(TJ_ENABLE_VULKAN_BRIDGE "Build the experimental strict native Vulkan presenter" OFF)
+if(TJ_ENABLE_VULKAN_BRIDGE)
+    if(NOT TARGET ps3recomp_vulkan_bridge)
+        message(FATAL_ERROR "TJ_ENABLE_VULKAN_BRIDGE requires the runtime ps3recomp_vulkan_bridge target")
+    endif()
+    target_link_libraries(tokyojungle PRIVATE ps3recomp_vulkan_bridge)
+    target_compile_definitions(tokyojungle PRIVATE TJ_ENABLE_VULKAN_BRIDGE=1)
+endif()
+# <dirent.h>/<unistd.h> shims map POSIX I/O used by ppu_fs.cpp onto MSVC's
+# <io.h>. They must never be on a POSIX include path: they would shadow the
+# real system headers (and <io.h> does not exist there).
+if(WIN32)
+    target_include_directories(tokyojungle PRIVATE
+        ${CMAKE_SOURCE_DIR}/src/compat)
+else()
+    # src/tj_platform.h -> runtime/platform/win32_compat.h (POSIX Win32 subset).
+    target_include_directories(tokyojungle PRIVATE
+        ${PS3RECOMP_DIR}/runtime/platform)
+    # The title C++ sources, runtime ppu_loader.cpp and the lifted PPU chunks
+    # speak the MSVC dialect (__declspec(thread/align), _byteswap_*, ...).
+    # msvc_compat.h maps those onto GCC/Clang spellings; in particular
+    # __declspec(thread) becomes __thread (real per-thread storage). Do NOT
+    # substitute -fdeclspec: on ELF targets Clang ignores the thread attribute
+    # and emits one global shared by every guest thread.
+    set(TJ_MSVC_COMPAT_HEADER "${PS3RECOMP_DIR}/runtime/platform/msvc_compat.h"
+        CACHE FILEPATH "MSVC-dialect compatibility header force-included on POSIX")
+    if(NOT EXISTS "${TJ_MSVC_COMPAT_HEADER}")
+        message(FATAL_ERROR
+            "TJ_MSVC_COMPAT_HEADER not found: ${TJ_MSVC_COMPAT_HEADER}\n"
+            "Non-Windows builds need msvc_compat.h (upstream ps3recomp "
+            "runtime/platform/msvc_compat.h); backport it or point "
+            "-DTJ_MSVC_COMPAT_HEADER at a reviewed copy.")
+    endif()
+    message(STATUS "MSVC dialect header: ${TJ_MSVC_COMPAT_HEADER}")
+    target_compile_options(tokyojungle PRIVATE
+        "$<$<COMPILE_LANGUAGE:CXX>:SHELL:-include ${TJ_MSVC_COMPAT_HEADER}>")
+endif()
 target_compile_definitions(tokyojungle PRIVATE PS3RECOMP_SPU_MAIN_WRITE_GATE)
 
 if(PS3RECOMP_BUILD_TESTS)
@@ -666,9 +703,12 @@ if(WIN32)
         winmm
     )
 else()
+    # SDL2, Threads, libm and libdl arrive PUBLIC from ps3recomp_runtime.
+    find_package(Threads REQUIRED)
     target_link_libraries(tokyojungle PRIVATE
-        pthread
+        Threads::Threads
         m
+        ${CMAKE_DL_LIBS}
     )
 endif()
 

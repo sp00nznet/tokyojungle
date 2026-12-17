@@ -17,6 +17,13 @@
 #include <windows.h>
 #include <io.h>
 #include <fcntl.h>
+#else
+#include "tj_platform.h"
+#include <cerrno>
+#include <csignal>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 // ps3recomp public headers
@@ -42,6 +49,7 @@
 #include "../../ps3recomp/libs/spurs/cellSpurs.h"
 
 extern "C" s32 sceNpBasicGetFriendListEntryCount(u32* count);
+extern "C" int cellSaveData_busy(void);
 
 // ps3recomp runtime internals — these headers are template-aware and
 // guard their own C linkage where needed; do not wrap them in extern "C".
@@ -59,6 +67,38 @@ extern "C" s32 sceNpBasicGetFriendListEntryCount(u32* count);
 // vm_base definition (declared extern in vm.h)
 uint8_t* vm_base = nullptr;
 
+#ifndef _WIN32
+/* Signal context only records a request. No logging, locks, guest calls or
+ * VM teardown is safe there. The next guest sysutil poll delivers the event. */
+volatile sig_atomic_t g_tj_exit_signal = 0;
+static void tj_exit_signal_handler(int number) { g_tj_exit_signal = number; }
+struct TjExitSignals {
+    struct sigaction old_int{}, old_term{};
+    bool installed = false;
+    TjExitSignals() {
+        struct sigaction action{};
+        action.sa_handler = tj_exit_signal_handler;
+        sigemptyset(&action.sa_mask);
+        if (sigaction(SIGINT, &action, &old_int) != 0) {
+            perror("[TJ] sigaction SIGINT");
+            return;
+        }
+        if (sigaction(SIGTERM, &action, &old_term) != 0) {
+            perror("[TJ] sigaction SIGTERM");
+            sigaction(SIGINT, &old_int, nullptr);
+            return;
+        }
+        installed = true;
+    }
+    ~TjExitSignals() {
+        if (installed) {
+            sigaction(SIGINT, &old_int, nullptr);
+            sigaction(SIGTERM, &old_term, nullptr);
+        }
+    }
+};
+#endif
+
 // Global module registry and syscall table (declared extern in headers)
 ps3_module_registry g_ps3_module_registry = {};
 /* The syscall table lives in the runtime (lv2_register.c); we register into
@@ -71,6 +111,7 @@ int g_hle_dispatch_count = 0;
 
 // ELF loader
 #include "elf_loader.h"
+#include "tj_input_identity.h"
 
 // Import table resolver and HLE heap
 #include "import_resolver.h"
@@ -789,11 +830,12 @@ void tj_cellSailCompleteNoMediaAfterLoad(void)
 static int64_t tj_sys_ppu_thread_join(ppu_context* ctx)
 {
     /* The scene controller joins its loading_thread through JThread at this
-     * USA ELF callsite. Title/menu loads do not execute the Survival-only
+     * per-input callsite (US 0x001F0EBC, EU 0x001F0F8C). Title/menu loads do not execute the Survival-only
      * 001EFC5C return hook, so their movies otherwise wait forever after EOS.
      * Observe successful completion of the real join; unrelated joins and
      * failed waits must not release the movie/loader completion latch. */
-    const bool scene_loader_join = ctx->lr == 0x001F0EBCu;
+    const bool scene_loader_join =
+        ctx->lr == tj_input_identity().scene_loader_join_lr;
     const int64_t result = sys_ppu_thread_join(ctx);
     if (result == CELL_OK && scene_loader_join)
         tj_cellSailCompleteNoMediaAfterLoad();
@@ -2745,6 +2787,18 @@ static void tj_sceNpEulaCheckEulaStatus(ppu_context* ctx)
 
 static void tj_cellSysutilCheckCallback(ppu_context* ctx)
 {
+#ifndef _WIN32
+    extern volatile sig_atomic_t g_tj_exit_signal;
+    static bool exit_queued = false;
+    if (g_tj_exit_signal && !exit_queued) {
+        /* Queue on the consumer's thread: the runtime sysutil event queue
+         * is not synchronized. Let the guest own saving and worker teardown. */
+        exit_queued = true;
+        fprintf(stderr, "[TJ] signal %d: delivering guest REQUEST_EXITGAME at sysutil poll\n",
+                (int)g_tj_exit_signal);
+        cellSysutilQueueEvent(0, CELL_SYSUTIL_REQUEST_EXITGAME, 0);
+    }
+#endif
     const int32_t rc = cellSysutilCheckCallback();
 
     uint32_t expected = 2;
@@ -2830,6 +2884,9 @@ static void tj_redirect_std_stream_to_file(const wchar_t* env_name,
 
 int main(int argc, char* argv[])
 {
+#ifndef _WIN32
+    TjExitSignals exit_signals;
+#endif
 #ifdef _WIN32
     /* Before anything logs (see tj_redirect_std_stream_to_file). */
     tj_redirect_std_stream_to_file(L"TJ_STDERR_FILE", "TJ_STDERR_FILE", 2,
@@ -3000,6 +3057,20 @@ int main(int argc, char* argv[])
     // 2. Load ELF
     const char* elf_path = "input/EBOOT.ELF";
     if (argc > 1) elf_path = argv[1];
+
+    const TjInputIdentity* input_id = tj_input_identity_select(elf_path);
+    if (!input_id) {
+        vm_shutdown();
+        return EXIT_FAILURE;
+    }
+    {
+        /* The package's own hdd0 game directory maps onto the VFS root too.
+         * Keep the US mapping (registered above) and add the loaded input's. */
+        char hdd_game[64];
+        snprintf(hdd_game, sizeof(hdd_game), "/dev_hdd0/game/%s/", input_id->title_id);
+        if (strcmp(input_id->title_id, "NPUA80523") != 0)
+            cellfs_add_path_mapping(hdd_game, "");
+    }
 
     printf("[TJ] Loading ELF: %s\n", elf_path);
     ElfLoadResult elf = load_elf_into_vm(elf_path);
@@ -3293,12 +3364,27 @@ int main(int argc, char* argv[])
      * the guest reads as a garbage error code. Nothing should write here after
      * resolution, so a fault names the culprit via the crash filter. */
     if (getenv("TJ_OPD_GUARD")) {
+#ifdef _WIN32
         DWORD old = 0;
         if (VirtualProtect(vm_base + HLE_OPD_BASE, HLE_OPD_SIZE, PAGE_READONLY, &old))
             printf("[TJ] OPD arena 0x%08X+0x%X is now read-only\n",
                    HLE_OPD_BASE, HLE_OPD_SIZE);
         else
             printf("[TJ] OPD guard failed (err %lu)\n", GetLastError());
+#else
+        /* mprotect needs page granularity; never widen the guard onto
+         * neighbouring guest data. */
+        const uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
+        const uintptr_t start = (uintptr_t)(vm_base + HLE_OPD_BASE);
+        if (start % page != 0 || HLE_OPD_SIZE % page != 0)
+            printf("[TJ] OPD guard failed: arena 0x%08X+0x%X is not page-aligned\n",
+                   HLE_OPD_BASE, HLE_OPD_SIZE);
+        else if (mprotect((void*)start, HLE_OPD_SIZE, PROT_READ) == 0)
+            printf("[TJ] OPD arena 0x%08X+0x%X is now read-only\n",
+                   HLE_OPD_BASE, HLE_OPD_SIZE);
+        else
+            printf("[TJ] OPD guard failed (errno %d)\n", errno);
+#endif
     }
 
     // 3. Initialize PPU context
@@ -3488,8 +3574,15 @@ int main(int argc, char* argv[])
 
     /* Present diagnostics may duplicate the watchdog's main-thread handle,
      * so join the ticker before closing that handle. */
+#ifndef _WIN32
+    if (cellSaveData_busy()) {
+        fprintf(stderr, "[TJ] guest returned: waiting for save completion before process exit\n");
+        while (cellSaveData_busy()) Sleep(1);
+    }
+#endif
     tj_stop_present_thread();
     tj_stop_watchdog();
+#ifdef _WIN32
     if (guest_world_registered_count() != 1) {
         fprintf(stderr, "[guest-world] refusing vm_shutdown with %u registered worker(s)\n",
                 guest_world_registered_count());
@@ -3498,4 +3591,15 @@ int main(int argc, char* argv[])
     guest_world_unregister_current();
     vm_shutdown();
     return EXIT_SUCCESS;
+#else
+    /* POSIX has no guest-world registry/exclusion implementation yet, so its
+     * count of zero cannot prove the absence of memory users. Keep VM mapped
+     * until the OS releases the process, avoiding static teardown races with
+     * any remaining runtime workers. The guest has already returned and saves
+     * are idle; owned presentation/interrupt workers were stopped above. */
+    guest_world_unregister_current();
+    fprintf(stderr, "[TJ] guest shutdown complete; retaining VM until POSIX process exit (no guest-world registry)\n");
+    fflush(nullptr);
+    _exit(EXIT_SUCCESS);
+#endif
 }

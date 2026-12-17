@@ -239,7 +239,9 @@ static uint32_t create_opd(uint32_t code_addr, uint32_t toc) {
  * distinct guest address so the log names the import instead of showing an
  * anonymous shared stub. TJ_GENERIC_BASE sits inside the HLE range
  * (0x01100000-0x011FFFFF) well clear of the hand-assigned HLE_ADDR(n). */
-#define TJ_GENERIC_MAX   512
+/* 1024 * 4 bytes keeps every generic address below 0x01181000, inside the
+ * HLE range. EU currently uses 182 unresolved + 311 routed = 493 slots. */
+#define TJ_GENERIC_MAX   1024
 #define TJ_GENERIC_BASE  0x01180000u
 #define TJ_GENERIC_ADDR(n) (TJ_GENERIC_BASE + (n) * 4u)
 

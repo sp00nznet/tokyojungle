@@ -376,7 +376,12 @@ extern const uint64_t   function_table_count;  /* entries, excluding sentinel */
  * Runtime HLE dispatch table — for dynamically registered HLE import handlers.
  * Checked before the compile-time dispatch table so HLE imports take priority.
  */
-#define HLE_DISPATCH_MAX 512
+/* Hand-assigned HLE handlers + per-slot generic stubs + imports routed to
+ * ps3recomp. The EU input with all verified .sceStub thunks restored needs
+ * 61 + 182 + 311 = 554 entries; 512 silently dropped the tail, so e.g.
+ * generic slot 451 (0x0118070C) became an unresolved indirect call during CRT
+ * startup. Keep headroom, and never drop an entry silently. */
+#define HLE_DISPATCH_MAX 2048
 typedef struct {
     uint32_t guest_addr;
     recomp_func_t handler;
@@ -392,10 +397,17 @@ extern int g_hle_dispatch_count;
 #endif
 
 static inline void hle_register(uint32_t guest_addr, recomp_func_t handler) {
-    if (g_hle_dispatch_count < HLE_DISPATCH_MAX) {
-        g_hle_dispatch[g_hle_dispatch_count].guest_addr = guest_addr;
-        g_hle_dispatch[g_hle_dispatch_count].handler = handler;
-        g_hle_dispatch_count++;
+    if (g_hle_dispatch_count >= HLE_DISPATCH_MAX) {
+        /* An unregistered import address is reached later as an "unresolved
+         * indirect call" far from the cause. Fail here instead. */
+        fprintf(stderr, "[HLE] FATAL: HLE dispatch table full (%d); cannot register "
+                        "guest 0x%08X -- raise HLE_DISPATCH_MAX\n",
+                g_hle_dispatch_count, (unsigned)guest_addr);
+        fflush(stderr);
+        abort();
     }
+    g_hle_dispatch[g_hle_dispatch_count].guest_addr = guest_addr;
+    g_hle_dispatch[g_hle_dispatch_count].handler = handler;
+    g_hle_dispatch_count++;
 }
 

@@ -3,6 +3,12 @@
 The manifest is derived from the verified original ELF. Every comparison,
 including non-record forms, must retain its function, order, and operands.
 Only the missing CR6 side effect is appended; vector results are unchanged.
+
+Each verified input has its own manifest. vector_compare_record.json is the
+US reference. Another release's manifest (--make-manifest with that ELF) is
+derived from its own instruction words. Every entry must then map one-to-one
+onto the reference entry with the same ordinal, operation, registers and
+record bit, at the PC and owner given by input_identity's verified bands.
 """
 import argparse
 import bisect
@@ -12,10 +18,20 @@ import json
 from pathlib import Path
 import re
 import struct
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import input_identity as identity
 
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = Path(__file__).with_name("vector_compare_record.json")
-ELF_SHA256 = "6d253f6429485b43b816fd6884611377626ee95db5dd9200ea58395c93a0812d"
+ELF_SHA256 = identity.US_NPUA80523_SHA256
+MANIFESTS = {
+    identity.US.sha256: MANIFEST,
+    identity.EU.sha256: Path(__file__).with_name("vector_compare_record.eu-npea00275.json"),
+}
+OPCODES = {198: "==", 454: ">=", 710: ">"}
+TOTAL = 578
 EXPECTED = {"==": 423, ">=": 19, ">": 136}
 EXPECTED_RECORD = {"==": 48, ">=": 19, ">": 105}
 FUNC_RE = re.compile(rb"(?m)^void func_([0-9A-F]{8})\(ppu_context\* ctx\) \{")
@@ -117,21 +133,99 @@ def make_manifest(files, elf_path):
     return result
 
 
-def validate_manifest(manifest):
-    if manifest.get("elf_sha256") != ELF_SHA256:
+def validate_manifest(manifest, expected_sha256=None):
+    sha = manifest.get("elf_sha256")
+    if sha not in MANIFESTS or (expected_sha256 and sha != expected_sha256):
         raise ValueError("vector compare manifest provenance mismatch")
+    ident = identity.KNOWN[sha]
+    if not ident.is_reference and manifest.get("reference_manifest_sha256") != \
+            hashlib.sha256(MANIFEST.read_bytes()).hexdigest():
+        raise ValueError("vector compare manifest reference mismatch")
     entries = manifest["entries"]
     if dict(collections.Counter(e["signature"][2] for e in entries)) != EXPECTED:
         raise ValueError("vector compare manifest cohort mismatch")
     if dict(collections.Counter(e["signature"][2] for e in entries if e["record"])) != EXPECTED_RECORD:
         raise ValueError("vector compare record cohort mismatch")
-    sentinel = [e for e in entries if e["pc"] == "00133B64"]
+    sentinel = [e for e in entries if e["pc"] == ident.hex("00133B64")]
     if len(sentinel) != 1 or not sentinel[0]["record"] or sentinel[0]["signature"][2:] != ["==", 0, 0, 28]:
         raise ValueError("FLT_MAX sentinel guard mapping mismatch")
 
 
+def load_manifest(ident=None):
+    """Manifest for the active (or given) verified input identity."""
+    ident = ident or identity.active()
+    path = MANIFESTS[ident.sha256]
+    if not path.exists():
+        raise ValueError("no vector compare manifest for %s; run "
+                         "vector_compare_record.py --make-manifest input/EBOOT.ELF" % ident.name)
+    manifest = json.loads(path.read_text())
+    validate_manifest(manifest, ident.sha256)
+    return manifest
+
+
+def executable_comparisons(elf_path):
+    """Every VMX float compare word in the executable PT_LOAD, in PC order."""
+    data = Path(elf_path).read_bytes()
+    if data[:6] != b"\x7fELF\x02\x02":
+        raise ValueError("expected ELF64 big-endian image")
+    phoff = struct.unpack_from(">Q", data, 32)[0]
+    entsize, count = struct.unpack_from(">HH", data, 54)
+    found = []
+    for index in range(count):
+        kind, flags, offset, address, _, size, _, _ = struct.unpack_from(
+            ">IIQQQQQQ", data, phoff + index * entsize)
+        if kind != 1 or not flags & 1:
+            continue
+        for pc in range(address, address + size, 4):
+            word = struct.unpack_from(">I", data, offset + pc - address)[0]
+            if word >> 26 == 4 and (word & 1023) in OPCODES:
+                found.append((pc, OPCODES[word & 1023], (word >> 21) & 31,
+                              (word >> 16) & 31, (word >> 11) & 31, bool(word & 1024)))
+    return found
+
+
+def derive_manifest(files, elf_path):
+    """Manifest for a non-reference input, cross-checked entry by entry."""
+    ident = identity.identify(elf_path)
+    if ident.is_reference:
+        raise ValueError("reference manifest is made with make_manifest")
+    reference = json.loads(MANIFEST.read_text())
+    validate_manifest(reference, ELF_SHA256)
+    sources, sites = collect_sources(files)
+    function_starts = sorted({int(m[1], 16) for data in sources.values()
+                              for m in FUNC_RE.finditer(data)})
+    instructions = executable_comparisons(elf_path)
+    counts = (len(sites), len(instructions), len(reference["entries"]))
+    if counts != (TOTAL,) * 3:
+        raise ValueError("generated/original/reference compare count mismatch: %d/%d/%d" % counts)
+    entries = []
+    for (_, match, signature), (pc, op, vd, va, vb, record), ref in zip(
+            sites, instructions, reference["entries"]):
+        owner = int(signature[0], 16)
+        if signature[2:] != [op, vd, va, vb]:
+            raise ValueError("original/generated compare mismatch at %08X" % pc)
+        following = bisect.bisect_right(function_starts, owner)
+        if pc < owner or (following < len(function_starts) and pc >= function_starts[following]):
+            raise ValueError("original compare %08X outside generated owner %08X" % (pc, owner))
+        if ref["signature"][1:] != signature[1:] or ref["record"] != record:
+            raise ValueError("compare %08X differs from reference %s" % (pc, ref["pc"]))
+        if (ident.address(int(ref["pc"], 16)) != pc or
+                ident.address(int(ref["signature"][0], 16)) != owner):
+            raise ValueError("compare %08X/owner %08X is not the translated reference %s/%s"
+                             % (pc, owner, ref["pc"], ref["signature"][0]))
+        if match["tail"] not in (b"", record_suffix(vd, pc) if record else b""):
+            raise ValueError("unexpected comparison suffix")
+        entries.append({"signature": signature, "pc": "%08X" % pc, "record": record,
+                        "reference_pc": ref["pc"]})
+    result = {"elf_sha256": ident.sha256,
+              "reference_manifest_sha256": hashlib.sha256(MANIFEST.read_bytes()).hexdigest(),
+              "entries": entries}
+    validate_manifest(result, ident.sha256)
+    return result
+
+
 def prepare_patches(files, manifest=None):
-    manifest = manifest or json.loads(MANIFEST.read_text())
+    manifest = manifest or load_manifest()
     validate_manifest(manifest)
     sources, sites = collect_sources(files)
     entries = manifest["entries"]
@@ -175,12 +269,19 @@ def main():
     args = parser.parse_args()
     files = sorted((ROOT / "generated").glob("ppu_recomp_*.cpp"))
     if args.make_manifest:
-        if MANIFEST.exists():
+        ident = identity.identify(args.make_manifest)
+        target = MANIFESTS[ident.sha256]
+        if target.exists():
             raise ValueError("manifest already exists; refusing overwrite")
-        manifest = make_manifest(files, args.make_manifest)
+        if ident.is_reference:
+            manifest = make_manifest(files, args.make_manifest)
+        else:
+            manifest = derive_manifest(files, args.make_manifest)
         # Derived instruction metadata, not regenerated game source.
-        MANIFEST.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-        print("vector compare manifest: 578 mapped, 172 record instructions")
+        target.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        print("vector compare manifest (%s): 578 mapped, 172 record instructions -> %s"
+              % (ident.name, target.name))
+    identity.activate()
     if args.apply:
         print("vector compare record: %d patches" % patch_files(files))
     else:

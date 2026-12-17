@@ -11,9 +11,7 @@
 #include "../../ps3recomp/libs/video/cellGcmSys.h"
 #include "../../ps3recomp/libs/video/rsx_commands.h"
 #include "../../ps3recomp/libs/video/rsx_d3d12_backend.h"
-#ifdef _WIN32
-#include <windows.h>
-#endif
+#include "tj_platform.h"
 
 extern "C" int cellGcmFifoSubchannelMethod(u32, u32, u32);
 extern "C" int cellGcmReplayBeginFrame(u32, CellGcmFlipTicket*);

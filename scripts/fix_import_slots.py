@@ -18,9 +18,13 @@ Resolving each NID through ps3recomp's NID database gives slot -> name, and
 HLE_ADDR_<X> -> name is the (obvious) table below. Idempotent: rerunning on
 corrected source rewrites the same values.
 """
-import re, struct, sys
+import argparse, os, re, struct, sys
+from pathlib import Path
 
-sys.path.insert(0, r'G:/recomp/ps3games/ps3recomp/tools')
+_TOOLS = os.environ.get('PS3RECOMP_TOOLS') or str(
+    Path(__file__).resolve().parents[2] / 'ps3recomp' / 'tools')
+sys.path.insert(0, _TOOLS)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from nid_database import get_default_db
 
 ELF = 'input/EBOOT.ELF'
@@ -105,7 +109,47 @@ def load_segments(d):
     return segs
 
 
+def loader_import_slots(by_nid):
+    """name -> slot / slot -> nid from ps3recomp's loader import table.
+
+    Region independent: each verified thunk's lwz gives its slot directly
+    (add_import_stubs.thunk_slot), so no US name-table bounds are needed."""
+    from add_import_stubs import load_imports, thunk_slot, segments
+    data = open(ELF, 'rb').read()
+    code = [s for s in segments(data) if s[3] & 1][0]
+    name_to_slot, slot_to_nid = {}, {}
+    for entry in load_imports(ELF):
+        stub, nid = int(str(entry['stub']), 0), int(str(entry['nid']), 0)
+        words = struct.unpack_from('>8I', data, code[2] + stub - code[0])
+        slot = thunk_slot(words)
+        named = by_nid.get(nid)
+        if not named:
+            continue
+        name_to_slot.setdefault(named[1], slot)
+        slot_to_nid.setdefault(slot, nid)
+    return name_to_slot, slot_to_nid
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--header-only', action='store_true',
+                        help='write generated/tj_import_names.h from the loader '
+                             'import table; report but never rewrite src/hle_imports.h')
+    args = parser.parse_args()
+    if args.header_only:
+        name_to_slot, slot_to_nid = loader_import_slots(getattr(get_default_db(), '_by_nid'))
+        print("import table (loader): %d names resolved" % len(name_to_slot))
+        write_header(name_to_slot, slot_to_nid)
+        src = open(SRC, encoding='utf-8', newline='').read()
+        pat = re.compile(r'resolve_import\(0x([0-9A-Fa-f]+),\s*HLE_ADDR_([A-Z0-9_]+),\s*toc\)')
+        differ = [(m.group(2), int(m.group(1), 16), name_to_slot[HANDLERS[m.group(2)]])
+                  for m in pat.finditer(src)
+                  if HANDLERS.get(m.group(2)) in name_to_slot and
+                  name_to_slot[HANDLERS[m.group(2)]] != int(m.group(1), 16)]
+        for suffix, old, new in differ:
+            print("  src slot differs: HLE_ADDR_%s 0x%06X -> 0x%06X (not rewritten)" % (suffix, old, new))
+        print("src/hle_imports.h slots: %d differ from this ELF (unchanged)" % len(differ))
+        return 0
     d = open(ELF, 'rb').read()
     segs = load_segments(d)
 
@@ -149,6 +193,12 @@ def main():
             va += 0x2C
     print("import table: %d module descriptors, %d names resolved"
           % (descs, len(name_to_slot)))
+    write_header(name_to_slot, slot_to_nid)
+    rewrite_source(name_to_slot)
+    return 0
+
+
+def write_header(name_to_slot, slot_to_nid):
 
     # Emit slot -> {nid, name} for the runtime. The name makes an unimplemented
     # import self-describing in the log; the NID lets the boot harness ask
@@ -192,6 +242,9 @@ def main():
         f.write("\n".join(L) + "\n")
     print("wrote %s (%d names)" % (hdr, len(name_to_slot)))
 
+
+def rewrite_source(name_to_slot):
+
     src = open(SRC, encoding='utf-8', newline='').read()
     pat = re.compile(r'resolve_import\(0x([0-9A-Fa-f]+),\s*HLE_ADDR_([A-Z0-9_]+),\s*toc\)')
     fixed = kept = unknown = 0
@@ -215,7 +268,6 @@ def main():
     open(SRC, 'w', encoding='utf-8', newline='').write(out)
     print("slots: %d corrected, %d already right, %d not in the table"
           % (fixed, kept, unknown))
-    return 0
 
 
 if __name__ == '__main__':

@@ -21,7 +21,14 @@
 #include "ps3emu/guest_call.h"
 #include <stdio.h>
 #include <stdlib.h>
-#include <windows.h>
+#include "tj_platform.h"
+#include "tj_input_identity.h"
+#ifndef _WIN32
+#include <execinfo.h>
+#include <limits.h>
+#include <strings.h>
+#include <unistd.h>
+#endif
 #include <string.h>
 #include <map>
 #include <new>
@@ -46,6 +53,12 @@ extern "C" void spu_reservation_notify_write(uint32_t ea, uint32_t size);
 extern "C" void tj_jobchain_trace_arm_after_scene(void);
 extern "C" void spu_taskset_signal_trace_arm_after_scene(void);
 extern "C" volatile LONG g_tj_geometry_trace_armed;
+#ifndef _WIN32
+/* spu_drain.c owns the Windows definition. Match its width and linkage on
+ * POSIX, where its Windows-only diagnostic implementation is absent. */
+static_assert(sizeof(LONG) == 4, "shared trace flags require 32-bit LONG");
+extern "C" { volatile LONG g_tj_geometry_trace_armed = 0; }
+#endif
 
 /* Read-only producer provenance for the matching FIFO depth-state trace. */
 void tj_depth_mask_emit_trace(ppu_context* ctx, uint32_t header_ea,
@@ -501,15 +514,16 @@ void tj_title_menu_state_trace(ppu_context* ctx, uint32_t menu_ea,
 {
     static const bool trace_state = getenv("TJ_TITLE_STATE") != nullptr;
     static const bool title_gate = getenv("TJ_TITLE_GATE") != nullptr;
+    const uint32_t menu_return_lr = tj_input_identity().title_menu_return_lr;
     if (trace_state && ctx && ctx->thread_id != 1 &&
-        (uint32_t)ctx->lr == 0x001F10E8u) {
+        (uint32_t)ctx->lr == menu_return_lr) {
         static thread_local unsigned rejected_actor_hits = 0;
         if (rejected_actor_hits++ < 2)
             fprintf(stderr, "[TJ-TITLE-ACTOR] ignored tid=%llu menu=%08X result=%08X\n",
                     (unsigned long long)ctx->thread_id, menu_ea, result);
     }
     if ((!trace_state && !title_gate) || !ctx || ctx->thread_id != 1 ||
-        (uint32_t)ctx->lr != 0x001F10E8u) return;
+        (uint32_t)ctx->lr != menu_return_lr) return;
 
     const uint32_t toc = (uint32_t)ctx->gpr[2];
     if (!toc || !menu_ea || menu_ea != vm_read32(toc + 0x135C)) return;
@@ -674,15 +688,42 @@ void tj_title_ready_input_poll(ppu_context* ctx, uint32_t menu_ea,
     }
 }
 
+#ifdef _WIN32
+#define TJ_PATH_SEP '\\'
+static bool tj_full_path(char* out, const char* in, size_t size)
+{
+    return _fullpath(out, in, size) != nullptr;
+}
+#else
+#define TJ_PATH_SEP '/'
+#define _strnicmp strncasecmp
+#define _stricmp strcasecmp
+/* _fullpath semantics: absolute, normalized where the path exists, no
+ * existence requirement. realpath() normalizes existing paths; otherwise use
+ * the cwd-joined spelling (".." stays a literal component and therefore can
+ * never satisfy the leaf/parent name checks below). */
+static bool tj_full_path(char* out, const char* in, size_t size)
+{
+    char resolved[PATH_MAX];
+    if (realpath(in, resolved))
+        return snprintf(out, size, "%s", resolved) < (int)size;
+    if (in[0] == '/')
+        return snprintf(out, size, "%s", in) < (int)size;
+    char cwd[PATH_MAX];
+    if (!getcwd(cwd, sizeof(cwd))) return false;
+    return snprintf(out, size, "%s/%s", cwd, in) < (int)size;
+}
+#endif
+
 static bool tj_title_save_probe_root_allowed(const char* root)
 {
     char path[1024];
-    if (!root || !_fullpath(path, root, sizeof(path))) return false;
-    char* leaf = strrchr(path, '\\');
+    if (!root || !tj_full_path(path, root, sizeof(path))) return false;
+    char* leaf = strrchr(path, TJ_PATH_SEP);
     if (!leaf || _strnicmp(leaf + 1, "savedata-menu-probe-", 20) != 0)
         return false;
     *leaf = 0;
-    char* parent = strrchr(path, '\\');
+    char* parent = strrchr(path, TJ_PATH_SEP);
     return parent && _stricmp(parent + 1, "candidate-runtime") == 0;
 }
 
@@ -696,13 +737,17 @@ static int tj_title_save_probe_request(const char* mode, const char* root)
     if (!mode || strcmp(mode, "1") != 0) return 0;
     if (!tj_title_save_probe_root_allowed(root)) return -1;
     if (!g_ps3_guest_caller) return -2;
-    if (vm_read32(0x0034C210) != 0x001AC41C ||
+    const TjInputIdentity& id = tj_input_identity();
+    if (vm_read32(0x0034C210) != id.save_starter_pc ||
         vm_read32(0x0034C214) != 0x00359220 ||
         vm_read32(0x003591F8) != 0x0034C248 ||
-        vm_read32(0x0034C248) != 0x001ACEB8 ||
+        vm_read32(0x0034C248) != id.save_worker_pc ||
         vm_read32(0x0034C24C) != 0x00359220) return -3;
+    /* Save directory naming is only verified for some inputs. */
+    if (!id.save_dir_prefix) return -6;
     char payload[1200];
-    int n = snprintf(payload, sizeof(payload), "%s/NPUA80523-AUTO-/SYS-DATA", root);
+    int n = snprintf(payload, sizeof(payload), "%s/%s/SYS-DATA", root,
+                     id.save_dir_prefix);
     if (n < 0 || n >= (int)sizeof(payload) ||
         GetFileAttributesA(payload) != INVALID_FILE_ATTRIBUTES) return -4;
     /* The save worker serializes memory; it does not initialize a profile.
@@ -947,6 +992,8 @@ void tj_survival_loader_result_trace(ppu_context* ctx, uint32_t return_ea,
  * This is called from an idempotent post-lift injection in func_001F0BC0.
  * It only reports field changes, plus the exact return from the loading-thread
  * completion probe, so diagnostic runs stay bounded and readable. */
+extern "C" void cellPadDebugPulse(uint16_t buttons, uint32_t hold_ms);
+
 void tj_survival_scene_state_trace(ppu_context* ctx, uint32_t scene_ea,
                                    uint32_t site)
 {
@@ -957,7 +1004,9 @@ void tj_survival_scene_state_trace(ppu_context* ctx, uint32_t scene_ea,
         getenv("TJ_JOBCHAIN_TRACE_AFTER_SCENE") != nullptr;
     const bool trace_signal_after_scene =
         getenv("TJ_SPU_SIGNAL_TRACE") != nullptr;
-    if (!trace_state && !report_ready && !title_gate &&
+    static int auto_start = -1;
+    if (auto_start < 0) auto_start = getenv("TJ_AUTO_START") != nullptr;
+    if (!trace_state && !report_ready && !title_gate && !auto_start &&
         !trace_jobchain_after_scene && !trace_signal_after_scene) return;
     if (!scene_ea) {
         InterlockedExchange(&g_tj_survival_scene_ready, 0);
@@ -1003,6 +1052,27 @@ void tj_survival_scene_state_trace(ppu_context* ctx, uint32_t scene_ea,
     now.gate_1328_2c = p1328 ? vm_read8(p1328 + 0x2C) : 0xFF;
     now.gate_1328_2d = p1328 ? vm_read8(p1328 + 0x2D) : 0xFF;
     now.gate_1378_1 = p1378 ? vm_read8(p1378 + 1) : 0xFF;
+
+    /* TJ_AUTO_START=1 (set by the Linux launcher): after Survival loads, the
+     * scene waits in mode 2 / state 2 with its 30-frame countdown armed until
+     * the START edge (pad edge table slot 14, *(TOC+0x1308)+0xE) is set. On
+     * Linux that card renders as a blank white screen, so after it has been
+     * idle for about a second press START once through the pad layer, exactly
+     * as a player would. */
+    if (auto_start) {
+        static uint32_t waiting_scene = 0, waited = 0, pressed_scene = 0;
+        const bool parked = now.mode == 2 && now.state == 2 && now.countdown == 30 &&
+                            now.loading == 0 && now.gate_1308 == 0 && now.gate_1324 == 0;
+        if (!parked) { waiting_scene = 0; waited = 0; }
+        else if (pressed_scene != scene_ea) {
+            if (waiting_scene != scene_ea) { waiting_scene = scene_ea; waited = 0; }
+            if (++waited >= 60) {
+                pressed_scene = scene_ea;
+                fprintf(stderr, "[TJ-AUTO-START] Survival START card idle; pressing START\n");
+                cellPadDebugPulse(0x0008u /* CELL_PAD_CTRL_START */, 150u);
+            }
+        }
+    }
 
     if (title_gate && ctx->thread_id == 1) {
         const bool exact_title_scene = now.mode == 0 &&
@@ -1414,6 +1484,17 @@ extern "C" void ppu_dump_guest_stack(ppu_context* ctx, const char* tag);
  * that guest function. Resolve each frame to the entry whose body address is
  * the largest <= the return address. This works where the guest-stack scan
  * does not, because the lifted ABI does not maintain guest lr. */
+/* Host return addresses of the calling thread, innermost first. */
+static unsigned tj_capture_host_backtrace(void** frames, unsigned capacity)
+{
+#ifdef _WIN32
+    return RtlCaptureStackBackTrace(0, (DWORD)capacity, frames, 0);
+#else
+    const int n = backtrace(frames, (int)capacity);
+    return n > 0 ? (unsigned)n : 0u;
+#endif
+}
+
 static uint32_t tj_guest_of_host_ra(uintptr_t ra, uintptr_t* off)
 {
     uintptr_t best = 0;
@@ -1456,7 +1537,7 @@ void tj_abort(ppu_context* ctx)
     }
 
     void* bt[64];
-    unsigned short n = RtlCaptureStackBackTrace(0, 64, bt, 0);
+    unsigned short n = (unsigned short)tj_capture_host_backtrace(bt, 64);
     fprintf(stderr, "[TJ] guest chain (resolved from the host stack):\n");
     for (unsigned short i = 0; i < n; i++) {
         uintptr_t off = 0;
@@ -1518,6 +1599,9 @@ static void tj_peek(void)
     fprintf(stderr, "\n");
 }
 
+#ifdef _WIN32
+/* SEH/VEH crash reporting (main.cpp uses it only under _WIN32). POSIX fault
+ * reporting belongs to the runtime's signal handling, not this file. */
 extern "C" int tj_crash_filter(unsigned long code, void* exception_info)
 {
     tj_peek();
@@ -1582,3 +1666,4 @@ extern "C" LONG CALLBACK tj_vectored_crash_logger(EXCEPTION_POINTERS* ep)
     InterlockedExchange(&reporting, 0);
     return EXCEPTION_CONTINUE_SEARCH;
 }
+#endif /* _WIN32 */

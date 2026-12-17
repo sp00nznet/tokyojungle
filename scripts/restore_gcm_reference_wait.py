@@ -1,9 +1,16 @@
-"""Restore only the original GCM reference fence that an old boot stub removed."""
+"""Restore only the original GCM reference fence that an old boot stub removed.
+
+Addresses below are the US reference; input_identity.active() places them for
+the verified input (the EU code is byte-identical at its translated range).
+"""
 from pathlib import Path
 import argparse
 import hashlib
 import struct
 import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import input_identity as identity
 
 ROOT = Path(__file__).resolve().parents[1]
 TOOLS = Path(__file__).resolve().parents[2] / "ps3recomp" / "tools"
@@ -13,7 +20,20 @@ ORIGINAL_HASH = "bfb0087c4e776fa9130330322ce845cf4af569c53fa764d6f660753a536d36f
 STUB = b"void func_001F8C4C(ppu_context* ctx) { /* OVERRIDE: lv2 wait-for-state spin (sys_timer_usleep + poll) */ ctx->gpr[3] = 0; }"
 
 
+def _start_end():
+    ident = identity.active()
+    start, end = ident.address(START), ident.address(END - 4) + 4
+    if end - start != END - START:
+        raise RuntimeError("GCM reference-wait range is not contiguous in %s" % ident.name)
+    return start, end
+
+
+def _name(address):
+    return identity.active().text("func_%08X" % address)
+
+
 def restored_function():
+    START, END = _start_end()
     data = ELF.read_bytes()
     offset = struct.unpack_from(">Q", data, 32)[0]
     size, count = struct.unpack_from(">HH", data, 54)
@@ -31,16 +51,17 @@ def restored_function():
     lifter = PPULifter()
     lifter.toc_base = 0x359220
     function = lifter.lift_function(disassemble_bytes(code, START), START, END)
-    if function.calls != [0x1F8CCC, 0x1F8BF4, 0x25DD40]:
+    if function.calls != [identity.active().address(a) for a in (0x1F8CCC, 0x1F8BF4, 0x25DD40)]:
         raise RuntimeError("Unexpected GCM reference-wait callees")
-    return ("void func_001F8C4C(ppu_context* ctx) {\n" +
+    return (("void %s(ppu_context* ctx) {\n" % _name(0x1F8C4C)) +
             "\n".join(function.body_lines) + "\n}").encode()
 
 
 def repair(path, apply=False):
     path = Path(path)
     original = path.read_bytes()
-    signature = b"void func_001F8C4C(ppu_context* ctx) {"
+    signature = ("void %s(ppu_context* ctx) {" % _name(0x1F8C4C)).encode()
+    stub = identity.active().text(STUB)
     if signature not in original:
         return 0
     if original.count(signature) != 1:
@@ -48,17 +69,18 @@ def repair(path, apply=False):
     restored = restored_function()
     newline = b"\r\n" if b"\r\n" in original else b"\n"
     restored = restored.replace(b"\n", newline)
-    if STUB not in original:
+    if stub not in original:
         start = original.index(signature)
         end = original.find(newline + b"}", start) + len(newline) + 1
         # A fresh lift already has the fence. Never replace another edited body.
         body = original[start:end]
-        required = (b"func_001F8CCC(ctx)", b"func_001F8BF4(ctx)",
-                    b"func_0025DD40(ctx)", b"lv2_syscall(ctx)", b"loc_001F8C98:")
+        required = tuple(identity.active().text(part) for part in (
+            b"func_001F8CCC(ctx)", b"func_001F8BF4(ctx)",
+            b"func_0025DD40(ctx)", b"lv2_syscall(ctx)", b"loc_001F8C98:"))
         if not all(part in body for part in required):
             raise RuntimeError("Unrecognized reference-wait body; no changes made")
         return 0
-    result = original.replace(STUB, restored, 1)
+    result = original.replace(stub, restored, 1)
     if apply:
         path.write_bytes(result)
     print(f"{path.name}: reference fence restored={apply} bytes={len(result)-len(original):+d} "
@@ -70,5 +92,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--apply", action="store_true")
     args = parser.parse_args()
+    identity.activate()
     changed = sum(repair(p, args.apply) for p in sorted((ROOT / "generated").glob("ppu_recomp_*.cpp")))
     print(f"reference-wait repairs: {changed}")

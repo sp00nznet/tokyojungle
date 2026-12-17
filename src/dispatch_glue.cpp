@@ -29,6 +29,7 @@
 #include "guest_world_rendezvous.h"
 #include "vm.h"
 #include "tj_callback_stack_pool.h"
+#include "tj_input_identity.h"
 #include <ps3emu/guest_call.h>
 
 /* ---------------------------------------------------------------------------
@@ -183,7 +184,8 @@ static void tj_guest_caller(uint32_t opd_addr,
     /* Bounded title-start evidence; does not alter callback or input policy. */
     static const bool trace_title_callbacks = std::getenv("TJ_TITLE_STATE") != nullptr;
     static thread_local unsigned title_callback_hits = 0;
-    if (trace_title_callbacks && func == 0x001F2D3Cu && title_callback_hits++ < 2) {
+    if (trace_title_callbacks && func == tj_input_identity().title_gcm_callback_pc &&
+        title_callback_hits++ < 2) {
         const uint32_t holder = vm_read32((uint32_t)cb_ctx.gpr[2] + 0x1550);
         const uint32_t object = holder ? vm_read32(holder) : 0;
         const uint32_t vtable = object ? vm_read32(object) : 0;
@@ -201,6 +203,17 @@ static void tj_guest_caller(uint32_t opd_addr,
     }
 
     g_active_ctx = &cb_ctx;
+    /* Bounded callback/label evidence for native bring-up. Observe the ABI's
+     * label64 slot before and after the real guest callback; never release it
+     * on the host. This also identifies which callback produced a change. */
+    static const bool trace_labels = std::getenv("TJ_GCM_LABEL_TRACE") != nullptr;
+    static std::atomic<unsigned> label_trace_count{0};
+    const bool trace_label = trace_labels &&
+        label_trace_count.fetch_add(1, std::memory_order_relaxed) < 16;
+    const uint32_t label_before = trace_label ? vm_read32(0x03000400u) : 0;
+    if (trace_label)
+        fprintf(stderr, "[TJ-CALLBACK-LABEL] event=enter opd=%08X pc=%08X toc=%08X label64=%08X\n",
+                opd_addr, func, toc, label_before);
     try {
         ps3_indirect_call(&cb_ctx);
 
@@ -216,6 +229,9 @@ static void tj_guest_caller(uint32_t opd_addr,
         g_trampoline_fn = nullptr;
         return;
     }
+    if (trace_label)
+        fprintf(stderr, "[TJ-CALLBACK-LABEL] event=return opd=%08X pc=%08X label64=%08X->%08X\n",
+                opd_addr, func, label_before, vm_read32(0x03000400u));
     g_active_ctx = saved_active;
 }
 
@@ -239,7 +255,10 @@ extern "C" void tj_install_guest_caller(void)
  * it's plenty.
  * -----------------------------------------------------------------------*/
 
-#include <windows.h>
+#include "tj_platform.h"
+#ifndef _WIN32
+#include <dlfcn.h>
+#endif
 
 static volatile ppu_context* g_watchdog_ctx = nullptr;
 static HANDLE g_watchdog_main_thread = NULL;
@@ -317,6 +336,7 @@ extern "C" uint32_t tj_resolve_host_rip(uintptr_t rip, uintptr_t* out_offset)
 {
     if (out_offset) *out_offset = 0;
 
+#ifdef _WIN32
     HMODULE containing = NULL;
     HMODULE self = GetModuleHandleA(NULL);
     if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
@@ -325,6 +345,16 @@ extern "C" uint32_t tj_resolve_host_rip(uintptr_t rip, uintptr_t* out_offset)
         containing != self) {
         return 0;
     }
+#else
+    /* Same policy on ELF: only RIPs inside the main executable image (which
+     * holds the generated code) may be named as guest functions. */
+    Dl_info containing{}, self{};
+    if (!dladdr(reinterpret_cast<void*>(rip), &containing) ||
+        !dladdr(reinterpret_cast<void*>(&tj_resolve_rip), &self) ||
+        containing.dli_fbase != self.dli_fbase) {
+        return 0;
+    }
+#endif
 
     static uintptr_t generated_lo = 0;
     static uintptr_t generated_hi = 0;
@@ -345,6 +375,7 @@ extern "C" uint32_t tj_resolve_host_rip(uintptr_t rip, uintptr_t* out_offset)
     return tj_resolve_rip(rip, out_offset);
 }
 
+#ifdef _WIN32
 static DWORD WINAPI tj_watchdog_thread(LPVOID)
 {
     if (!guest_world_register_current("tj-watchdog")) return 0;
@@ -612,3 +643,30 @@ extern "C" HANDLE tj_frame_prof_main_thread(void)
     }
     return copy;
 }
+#else /* !_WIN32 */
+/* The Windows watchdog suspends the main thread and reads its register
+ * context (SuspendThread/GetThreadContext). The POSIX platform layer
+ * deliberately does not emulate forced thread suspension (see
+ * win32_compat.h), so the sampling watchdog is not available here. Say so
+ * once instead of pretending to sample. Guest execution is unaffected: the
+ * watchdog is diagnostic only. */
+extern "C" void tj_install_watchdog(ppu_context* ctx)
+{
+    g_watchdog_ctx = ctx;
+    fprintf(stdout, "[TJ] Watchdog unavailable on this platform "
+                    "(no host-thread context sampling); continuing without it\n");
+    fflush(stdout);
+}
+
+extern "C" void tj_stop_watchdog(void)
+{
+    g_watchdog_ctx = nullptr;
+}
+
+/* No duplicable main-thread handle on POSIX; callers treat NULL as
+ * "main thread not sampled". */
+extern "C" HANDLE tj_frame_prof_main_thread(void)
+{
+    return NULL;
+}
+#endif /* _WIN32 */

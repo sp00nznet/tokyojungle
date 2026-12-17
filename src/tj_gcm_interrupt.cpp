@@ -1,7 +1,7 @@
 /* GPU interrupts must not re-enter the game main thread while it holds a
  * non-recursive guest mutex. This single worker owns all GCM callbacks; the
  * present thread only publishes completed interrupts and wakes it. */
-#include <windows.h>
+#include "tj_platform.h"
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>

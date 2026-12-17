@@ -1,5 +1,9 @@
 """Insert bounded loader-result diagnostics without decoding/reformatting PPU bytes."""
 from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import input_identity as identity
 
 SITES = {
     "001EF9C0": (
@@ -23,10 +27,17 @@ def injection(lr, callee, eol):
             % (lr, callee)).encode("ascii") + eol
 
 
+def active_sites():
+    """SITES (US reference addresses) placed for the active verified input."""
+    ident = identity.active()
+    return {ident.hex(owner): tuple((ident.hex(lr), ident.hex(callee)) for lr, callee in sites)
+            for owner, sites in SITES.items()}
+
+
 def patch_bytes(original):
     patched = original
     inserted = []
-    for owner, sites in SITES.items():
+    for owner, sites in active_sites().items():
         signature = ("void func_%s(ppu_context* ctx) {" % owner).encode("ascii")
         if signature not in patched:
             continue

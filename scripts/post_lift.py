@@ -3,12 +3,20 @@
 
 Run this after lifting and before compiling.  Generated sources are disposable:
 runtime bridges belong here, never in a hand-only generated edit.
+
+Every guest address below is the tested US release's (NPUA80523). main()
+identifies input/EBOOT.ELF and places each hook at that input's own address
+through input_identity's evidence-backed bands; unknown inputs are refused.
+Every anchor is still checked after placement.
 """
 import argparse
 import glob
 import os
 import re
 import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import input_identity as identity
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RECOMP_GLOB = os.path.join(ROOT, "generated", "ppu_recomp_*.cpp")
@@ -370,7 +378,9 @@ def patch_file(path):
 
             seams = [n for n, line in enumerate(block)
                      if line.strip() == TITLE_GATE_INPUT_NEXT]
-            if len(seams) != 1:
+            if TITLE_GATE_INPUT_NEXT is None:
+                pass  # declared unplaced for this input (see main)
+            elif len(seams) != 1:
                 print("WARNING: title controller-tick seams in %s: %d" %
                       (path, len(seams)), file=sys.stderr)
             else:
@@ -397,7 +407,9 @@ def patch_file(path):
             seams = [n for n in range(len(block) - 1)
                      if block[n].strip() == MAIN_MENU_GATE_BRANCH and
                      block[n + 1].strip() == MAIN_MENU_GATE_NEXT]
-            if len(seams) != 1:
+            if MAIN_MENU_GATE_BRANCH is None:
+                pass  # declared unplaced for this input (see main)
+            elif len(seams) != 1:
                 print("WARNING: main-menu ready seam in %s: %d" %
                       (path, len(seams)), file=sys.stderr)
             else:
@@ -487,13 +499,13 @@ def patch_file(path):
                     at = seams[0]
                     block[at:at + 1] = [
                         "        " + TASK_SIGNAL_MARK + "\n",
-                        "        ctx->lr = 0x0025CAE4;\n",
+                        "        " + _tr("ctx->lr = 0x0025CAE4;") + "\n",
                         "        extern bool tj_consume_spu_task_signal_substitution(uint32_t, uint32_t);\n",
                         "        if (tj_consume_spu_task_signal_substitution(\n",
                         "                (uint32_t)ctx->gpr[3], (uint32_t)ctx->gpr[4])) {\n",
                         "            ctx->gpr[3] = (int64_t)(int32_t)(0);\n",
                         "        } else {\n",
-                        "            func_0025EA20(ctx); DRAIN_TRAMPOLINE(ctx);\n",
+                        "            " + _tr("func_0025EA20(ctx); DRAIN_TRAMPOLINE(ctx);") + "\n",
                         "        }\n",
                     ]
                     patched.add(address)
@@ -548,11 +560,11 @@ def patch_file(path):
             entry_seams = [n for n, line in enumerate(block)
                            if line.strip() == COMPLETION_WAIT_ENTRY_AFTER]
             current_trace = any(
-                block[n].strip() == "if (((ctx->cr >> 0) & 2)) goto loc_0025CA70;" and
-                block[n + 1].strip() == "goto loc_0025CA88;"
+                block[n].strip() == _tr("if (((ctx->cr >> 0) & 2)) goto loc_0025CA70;") and
+                block[n + 1].strip() == _tr("goto loc_0025CA88;")
                 for n in range(len(block) - 1)) and \
                 sum(line.strip() == trace_jump for line in block) == 1 and \
-                sum(line.strip() == "goto loc_0025CA88;" for line in block) == 2
+                sum(line.strip() == _tr("goto loc_0025CA88;") for line in block) == 2
             marker_sites = [n for n, line in enumerate(block)
                             if COMPLETION_WAIT_MARK in line]
             current_lifecycle = False
@@ -635,11 +647,11 @@ def patch_file(path):
                                  "tj_completion_wait_active = tj_completion_wait_trace;",
                                  "if (tj_completion_wait_active) tj_spu_completion_wait_trace_record(ctx, (uint32_t)ctx->gpr[31], (uint32_t)ctx->gpr[29], 1);",
                              )]
-                    old_loop_branch = "if (((ctx->cr >> 0) & 2)) goto loc_0025CA70;"
+                    old_loop_branch = _tr("if (((ctx->cr >> 0) & 2)) goto loc_0025CA70;")
                     old_loop_at = next(n for n, line in enumerate(block)
                                        if line.strip() == old_loop_branch)
                     while (old_loop_at + 1 < len(block) and
-                           block[old_loop_at + 1].strip() == "goto loc_0025CA88;"):
+                           block[old_loop_at + 1].strip() == _tr("goto loc_0025CA88;")):
                         del block[old_loop_at + 1]
                 prologue_tail_sites = [n for n, line in enumerate(block)
                                        if line.strip() == COMPLETION_WAIT_PROLOGUE[-1]]
@@ -706,7 +718,7 @@ def patch_file(path):
                         continue
                     exit_at = exit_seams[0]
                     block[exit_at:exit_at] = [
-                        "        goto loc_0025CA88;\n",
+                        "        " + _tr("goto loc_0025CA88;") + "\n",
                         "loc_tj_completion_wait_trace:\n",
                         "        tj_spu_completion_wait_trace_record(ctx, (uint32_t)ctx->gpr[31], (uint32_t)ctx->gpr[0], 0);\n",
                         "loc_tj_completion_wait_trace_loop:\n",
@@ -714,7 +726,7 @@ def patch_file(path):
                         "        tj_spu_completion_wait_trace_record(ctx, (uint32_t)ctx->gpr[31], (uint32_t)ctx->gpr[29], 1);\n",
                         "        { int64_t a = (int32_t)ctx->gpr[29]; int64_t b = (int64_t)0; uint32_t cr_val = (a < b) ? 8 : (a > b) ? 4 : 2; ctx->cr = (ctx->cr & ~(0xFu << 0)) | (cr_val << 0); }\n",
                         "        if (((ctx->cr >> 0) & 2)) goto loc_tj_completion_wait_trace_loop;\n",
-                        "        goto loc_0025CA88;\n",
+                        "        " + _tr("goto loc_0025CA88;") + "\n",
                     ]
                     exit_at = next(n for n, line in enumerate(block)
                                    if line.strip() == COMPLETION_WAIT_EXIT_LABEL)
@@ -753,6 +765,56 @@ def patch_file(path):
     return patched
 
 
+def _tr(text):
+    """Place a US-reference address token string for the active input."""
+    return identity.active().text(text)
+
+
+# Module-level constants that hold US reference guest addresses.
+_ADDRESS_NAMES = (
+    "TASK_WAKE_ADDR", "TASK_SIGNAL_ADDR", "TASK_SIGNAL_CALL", "COMPLETION_WAIT_ADDR",
+    "COMPLETION_WAIT_ENTRY_AFTER", "COMPLETION_WAIT_EXIT_LABEL",
+    "COMPLETION_WAIT_LEGACY_RECHECK", "SCENE_STATE_ADDR", "SCENE_JOIN_AFTER",
+    "TITLE_GATE_SCENE_CALL", "FADE_STATE_ADDR", "NO_MEDIA_COMPLETE_ADDR",
+    "TITLE_STATE_ADDR", "MLAA_SKIP_ADDR")
+# Diagnostic-only seams an input may declare unplaced: key -> constant.
+_OPTIONAL_SEAMS = {
+    TITLE_GATE_INPUT_KEY: "TITLE_GATE_INPUT_NEXT",
+    MAIN_MENU_GATE_KEY: "MAIN_MENU_GATE_BRANCH",
+}
+
+
+def place_for_input(ident):
+    """Rebind this module's US reference addresses to `ident`'s addresses.
+
+    Returns {hook key: reason} for diagnostic seams the input declares
+    unplaced. Any other address outside a verified band raises."""
+    global HEAP_PATCHES, VRFIZ_PATCHES, FADE_TRACE_SITES, GEOMETRY_PRODUCER_SITES
+    global PROMPT_TEXT_SITE
+    identity.activate(ident)
+    if ident.is_reference:
+        return {}
+    g = globals()
+    unplaced = {}
+    for key, name in _OPTIONAL_SEAMS.items():
+        try:
+            g[name] = ident.text(g[name])
+        except identity.UnmappedAddress:
+            if key not in ident.unplaced_diagnostics:
+                raise
+            g[name] = None
+            unplaced[key] = ident.unplaced_diagnostics[key]
+    for name in _ADDRESS_NAMES:
+        # *_ADDR constants are bare 8-digit hex; the others are code text.
+        g[name] = ident.hex(g[name]) if name.endswith("_ADDR") else ident.text(g[name])
+    HEAP_PATCHES = {ident.hex(a): v for a, v in HEAP_PATCHES.items()}
+    VRFIZ_PATCHES = {ident.hex(a): v for a, v in VRFIZ_PATCHES.items()}
+    FADE_TRACE_SITES = {ident.text(k): v for k, v in FADE_TRACE_SITES.items()}
+    GEOMETRY_PRODUCER_SITES = {ident.hex(a): v for a, v in GEOMETRY_PRODUCER_SITES.items()}
+    PROMPT_TEXT_SITE = (ident.hex(PROMPT_TEXT_SITE[0]),) + PROMPT_TEXT_SITE[1:]
+    return unplaced
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--vector-minmax-be-only", action="store_true",
@@ -777,6 +839,12 @@ def main():
     if not files:
         print("post_lift: no generated PPU sources -- run the lifter first", file=sys.stderr)
         return 1
+    ident = identity.identify()
+    unplaced = place_for_input(ident)
+    print("post_lift: input %s" % ident.name)
+    for key, reason in sorted(unplaced.items()):
+        print("post_lift: NOT PLACED (diagnostic, declared for this input): %s -- %s"
+              % (key, reason))
     if args.prompts_only:
         found = sum(patch_prompt_text_file(path) for path in files)
         print("post_lift: prompt-text %d/1 sites" % found)
@@ -825,6 +893,7 @@ def main():
         FADE_STATE_ADDR, NO_MEDIA_COMPLETE_ADDR, TITLE_STATE_ADDR,
         TITLE_GATE_SCENE_KEY, TITLE_GATE_INPUT_KEY, MAIN_MENU_GATE_KEY, MLAA_SKIP_ADDR,
         PROMPT_TEXT_MARK}
+    want -= set(unplaced)
     print("post_lift: %d/%d patches; vector-minmax-be %d patches" %
           (len(done), len(want), vector_minmax_changed))
     print("post_lift: vector-compare-record %d patches" % vector_compare_changed)
