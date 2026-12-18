@@ -22,7 +22,11 @@
  * to claw and"; "Push the directional button up to check items." -> "Push
  * [Up] to check items."; "Evade the lunge with the R Stick." -> "Evade the
  * lunge with [Num8/4/2/6].". An unbound action keeps the original words.
- * A controller (or TJ_PROMPTS=0) leaves every string untouched.
+ * A controller (or TJ_PROMPTS=0) leaves every string untouched, except
+ * under TJ_PROMPTS=deck (the Linux / Steam Deck build): there the button
+ * names become the Deck's, matching the redrawn atlas glyphs: "Press the □
+ * button to claw" -> "Press the X button to claw"; L1 -> LB, R2 -> RT,
+ * START -> Menu, SELECT -> View. The D-pad and stick words stay.
  *
  * Text already on screen keeps its old words until the game draws that line
  * again. Logs: "[tj-prompts] text hook active" once, then one
@@ -33,6 +37,7 @@
 #include <mutex>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unordered_set>
 #include "tj_platform.h"
@@ -173,8 +178,17 @@ bool key_text(int vk, char* out, size_t cap)
     return false;
 }
 
+thread_local bool g_pad;   /* TJ_PROMPTS=deck: controller names, no brackets (per call) */
+
 bool put_key(Out& o, const int vks[ACT_COUNT], int act)
 {
+    if (g_pad) {
+        static const char* const pad[ACT_COUNT] = {
+            "A", "B", "X", "Y", "LB", "RB", "LT", "RT", "L3", "R3", "Menu", "View"};
+        if (act < 0 || act > ACT_SELECT || !pad[act]) return false;
+        o.put(pad[act]);
+        return true;
+    }
     char name[32];
     if (!key_text(vks[act], name, sizeof(name))) return false;
     o.put("[");
@@ -187,6 +201,7 @@ bool put_key(Out& o, const int vks[ACT_COUNT], int act)
  * W/A/S/D order: up, left, down, right. */
 bool put_group(Out& o, const int vks[ACT_COUNT], int first)
 {
+    if (g_pad) return false;
     const int order[4] = {first, first + 2, first + 1, first + 3};
     const int arrows[4] = {VK_UP, VK_LEFT, VK_DOWN, VK_RIGHT};
     bool all_arrows = true, all_numpad = true;
@@ -309,11 +324,12 @@ bool rewrite(const char* s, size_t len, const int vks[ACT_COUNT], Out& o)
              * button the word and a leading "the " go ("Press [Left Click]
              * to claw", not "the [Left Click] key"). */
             const size_t word = button_word_len(s, len, i + tok);
-            const bool mouse = is_mouse(vks[act]);
+            const bool mouse = !g_pad && is_mouse(vks[act]);
             Out trial = o;
             if (mouse && word) trial.drop_the();
             if (put_key(trial, vks, act)) {
-                if (word && !mouse) trial.put(word == 8 ? " keys" : " key");
+                if (word && g_pad) trial.put(s + i + tok, word);
+                else if (word && !mouse) trial.put(word == 8 ? " keys" : " key");
                 if (!trial.overflow) {
                     o = trial;
                     i += tok + word;
@@ -364,7 +380,18 @@ void tj_prompt_rewrite_job(uint32_t job)
         fprintf(stderr, "[tj-prompts] text hook active (func_00198590)\n");
     unsigned long long sig = 0;
     int vks[ACT_COUNT];
-    if (!job || !cellPad_prompt_keys(&sig, vks)) return;
+    static int pad_mode = -1;
+    if (pad_mode < 0) {
+        const char* v = getenv("TJ_PROMPTS");
+        pad_mode = v && !strcmp(v, "deck");
+    }
+    if (!job) return;
+    g_pad = false;
+    if (!cellPad_prompt_keys(&sig, vks)) {
+        if (!pad_mode) return;
+        memset(vks, 0, sizeof(vks));
+        g_pad = true;
+    }
     const uint32_t ea = job + (uint32_t)kJobString;
     char str[kJobCap];
     size_t len = 0;
