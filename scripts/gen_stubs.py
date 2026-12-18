@@ -392,6 +392,21 @@ def main():
 
     TOC_VALUE = int(args.toc, 16)
 
+    # This script predates the split-chunk lifter. Current ppu_lifter.py writes
+    # generated/ppu_recomp_NNN.cpp with its own function_table, and CMake globs
+    # every generated *.c/*.cpp: the files written below (ppu_stubs.c,
+    # missing_stubs.cpp, dispatch_table.c) would duplicate lifted symbols and
+    # replace real guest code with success-returning bodies (CRT init,
+    # func_001F3D78, func_0023D1FC, func_00245AC0, func_001F8C4C). Refuse
+    # instead of half-applying to a layout it cannot parse.
+    import glob as _glob
+    chunks = sorted(_glob.glob('generated/ppu_recomp_[0-9][0-9][0-9].cpp'))
+    if chunks:
+        print("gen_stubs.py: refusing split lifter output (%d chunks). "
+              "Use scripts/analyze.py and scripts/post_lift.py; no files changed."
+              % len(chunks))
+        return 2
+
     print("=== Tokyo Jungle Post-Lift Processing ===\n")
 
     print("[1/6] Renaming source to .cpp...")
@@ -416,4 +431,4 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())

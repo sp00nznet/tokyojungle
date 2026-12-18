@@ -84,7 +84,7 @@ def check_prerequisites() -> bool:
         print("Expected game IDs:")
         print("  NPUA80523 (NA Digital)")
         print("  BCAS20219 (JP Disc)")
-        print("  NPEA00421 (EU Digital)")
+        print("  NPEA00275 (EU Digital, verified v1.00 input; see scripts/input_identity.py)")
         return False
 
     # Check file size sanity (PS3 ELFs are typically several MB)
@@ -102,9 +102,12 @@ def check_prerequisites() -> bool:
 def main():
     parser = argparse.ArgumentParser(description="Tokyo Jungle binary analysis pipeline")
     parser.add_argument("--tools-dir", type=Path, help="Path to ps3recomp tools/ directory")
-    parser.add_argument("--skip-to", choices=["functions", "lift"],
+    parser.add_argument("--skip-to", choices=["functions", "opds", "imports", "lift", "post", "names"],
                         help="Skip to a specific pipeline stage")
     parser.add_argument("--dry-run", action="store_true", help="Print commands without executing")
+    parser.add_argument("--jobs", type=int, default=None,
+                        help="Lifter worker processes (use 1 where Python "
+                             "multiprocessing sockets are unavailable)")
     args = parser.parse_args()
 
     print("=" * 60)
@@ -140,15 +143,30 @@ def main():
           "--elf", elf],
          "Phase 2: Recovering vtable-only functions via OPD scan"),
 
+        # The firmware-import thunks (.sceStub.text) follow .text, outside the
+        # function finder's range. Without them the lifter treats every call to
+        # an import as "non-code" and drops it (see add_import_stubs.py).
+        ("imports", str(PROJECT_ROOT / "scripts" / "add_import_stubs.py"),
+         ["--in",  f"{output}/functions_with_opds.json",
+          "--out", f"{output}/functions_with_imports.json",
+          "--elf", elf],
+         "Phase 3: Adding verified firmware-import thunks"),
+
         ("lift", "ppu_lifter.py",
-         [elf, "--functions", f"{output}/functions_with_opds.json",
+         [elf, "--functions", f"{output}/functions_with_imports.json",
           "--output", output,
           "--header-name", "ppu_recomp.h",
-          "--source-name", "ppu_recomp.c"],
-         "Phase 3: Lifting PPU to C++"),
+          "--source-name", "ppu_recomp.c"]
+         + (["--jobs", str(args.jobs)] if args.jobs else []),
+         "Phase 4: Lifting PPU to C++"),
 
         ("post", str(PROJECT_ROOT / "scripts" / "post_lift.py"), [],
-         "Phase 4: Post-lift patches (CRT skips)"),
+         "Phase 5: Post-lift repairs (input-identity checked)"),
+
+        # generated/tj_import_names.h (slot -> NID/name) for src/hle_imports.h.
+        # Header only: src/ is never rewritten by the pipeline.
+        ("names", str(PROJECT_ROOT / "scripts" / "fix_import_slots.py"), ["--header-only"],
+         "Phase 6: Import slot names header"),
     ]
 
     # Skip stages if requested
