@@ -18,8 +18,8 @@ def main(argv=None):
     parser.add_argument('--profile',choices=['strict-vulkan','development'])
     parser.add_argument('--disable-mlaa',action=argparse.BooleanOptionalAction,default=None,
                         help='Explicit development workaround; disables guest MLAA')
-    parser.add_argument('--render-scale',type=int,choices=[1,2,3],default=None,
-                        help='Render at 2x (2560x1440) or 3x (3840x2160) the PS3 resolution')
+    parser.add_argument('--render-scale',type=int,choices=[1,2,3,4],default=None,
+                        help='Render at 2x (2560x1440), 3x (3840x2160) or 4x (5120x2880) the PS3 resolution')
     parser.add_argument('--fullscreen',action=argparse.BooleanOptionalAction,default=None,
                         help='Borderless full screen on the current display')
     parser.add_argument('--save-settings',action='store_true')

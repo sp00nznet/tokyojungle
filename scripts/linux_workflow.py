@@ -117,7 +117,7 @@ def load_settings(paths):
         if key in settings and not isinstance(settings[key],bool):
             raise ValueError(key+' setting must be boolean')
     if 'render_scale' in settings and (type(settings['render_scale']) is not int or settings['render_scale'] not in RENDER_SCALES):
-        raise ValueError('render_scale setting must be 1, 2 or 3')
+        raise ValueError('render_scale setting must be 1 to 4')
     return settings
 
 def write_json(path, value):
@@ -129,7 +129,7 @@ def write_json(path, value):
         stream.write('\n')
     temporary.replace(path)
 
-RENDER_SCALES = (1,2,3)
+RENDER_SCALES = (1,2,3,4)
 
 def clean_launch_environment(paths, prepared, saves, profile, disable_mlaa=False, render_scale=1, fullscreen=False):
     # Keep desktop session/driver discovery, never inherit game debug/bypass knobs or keys.
@@ -159,9 +159,9 @@ def clean_launch_environment(paths, prepared, saves, profile, disable_mlaa=False
         # Host FXAA on the GPU stands in for the skipped SPU MLAA.
         env['PS3RECOMP_VK_POST_AA'] = 'fxaa'
     if render_scale not in RENDER_SCALES:
-        raise ValueError('Render scale must be 1, 2 or 3')
+        raise ValueError('Render scale must be 1 to 4')
     if render_scale > 1:
-        # Targets at 2x/3x the PS3's size; the guest keeps its own coordinates.
+        # Targets at 2x-4x the PS3's size; the guest keeps its own coordinates.
         env['PS3RECOMP_VK_RENDER_SCALE'] = str(render_scale)
         # One submission per batch of draws instead of a GPU wait per draw:
         # the larger targets made those waits cost the frame rate.
