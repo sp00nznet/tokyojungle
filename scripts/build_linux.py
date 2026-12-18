@@ -61,8 +61,8 @@ def validate_spu_generation(prepared, manifest_path):
 def preflight():
     required = ['tokyojungle/CMakeLists.txt','ps3recomp/CMakeLists.txt',
         'tokyojungle/generated/ppu_recomp.h','tokyojungle/src/gen/ppu_hle_nids.cpp',
-        'tokyojungle/src/gen/spu_workloads.c','experiments/graphics/CMakeLists.txt',
-        'experiments/graphics/bridge/rsx_vk_bridge.c','experiments/graphics/bundle/build-bundle.sh',
+        'tokyojungle/src/gen/spu_workloads.c','ps3recomp/vulkan-bridge/CMakeLists.txt',
+        'ps3recomp/vulkan-bridge/bridge/rsx_vk_bridge.c','ps3recomp/vulkan-bridge/bundle/build-bundle.sh',
         'research/Vulkan-Headers/include/vulkan/vulkan.h']
     for name in required:
         if not (ROOT/name).is_file():
@@ -134,8 +134,8 @@ def main(argv=None):
                 if path.is_file():
                     sources.add(str(path.resolve()))
         # The external bundle has a separate compiler recipe; include its inputs explicitly.
-        for folder in (ROOT/'experiments/graphics/bundle',ROOT/'experiments/graphics/patches',
-                       ROOT/'experiments/graphics/bridge',ROOT/'ps3recomp-upstream/libs/video',
+        for folder in (ROOT/'ps3recomp/vulkan-bridge/bundle',ROOT/'ps3recomp/vulkan-bridge/patches',
+                       ROOT/'ps3recomp/vulkan-bridge/bridge',ROOT/'ps3recomp-upstream/libs/video',
                        ROOT/'research/Vulkan-Headers/include'):
             for path in folder.rglob('*'):
                 if path.is_file() and path.suffix in ('.c','.cpp','.h','.hpp','.sh','.patch','.txt'):
