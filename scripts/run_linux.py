@@ -18,6 +18,10 @@ def main(argv=None):
     parser.add_argument('--profile',choices=['strict-vulkan','development'])
     parser.add_argument('--disable-mlaa',action=argparse.BooleanOptionalAction,default=None,
                         help='Explicit development workaround; disables guest MLAA')
+    parser.add_argument('--render-scale',type=int,choices=[1,2,3],default=None,
+                        help='Render at 2x (2560x1440) or 3x (3840x2160) the PS3 resolution')
+    parser.add_argument('--fullscreen',action=argparse.BooleanOptionalAction,default=None,
+                        help='Borderless full screen on the current display')
     parser.add_argument('--save-settings',action='store_true')
     parser.add_argument('--dry-run',action='store_true')
     args = parser.parse_args(argv)
@@ -36,7 +40,9 @@ def main(argv=None):
             separate_code(path,prepared)
         profile = args.profile or settings.get('profile','development')
         disable_mlaa = args.disable_mlaa if args.disable_mlaa is not None else settings.get('disable_mlaa',False)
-        env = clean_launch_environment(paths,prepared,saves,profile,disable_mlaa)
+        render_scale = args.render_scale if args.render_scale is not None else settings.get('render_scale',1)
+        fullscreen = args.fullscreen if args.fullscreen is not None else settings.get('fullscreen',False)
+        env = clean_launch_environment(paths,prepared,saves,profile,disable_mlaa,render_scale,fullscreen)
         receipt = read_json(build/RECEIPT)
         binary = build/'tokyojungle'
         if (receipt.get('schema') != 1 or receipt.get('elf_sha256') != EU_ELF_SHA
@@ -58,15 +64,20 @@ def main(argv=None):
         if disable_mlaa:
             plan['environment']['TJ_DISABLE_MLAA'] = '1'
             plan['environment']['PS3RECOMP_VK_POST_AA'] = 'fxaa'
+        for key in ('PS3RECOMP_VK_RENDER_SCALE','VK_DRAW_BATCH','PS3RECOMP_FULLSCREEN'):
+            if key in env:
+                plan['environment'][key] = env[key]
         if args.dry_run:
             print(json.dumps(plan,indent=2)); return 0
         for path in (*paths.values(),saves,paths['cache']/'spirv'):
             path.mkdir(parents=True,exist_ok=True,mode=0o700)
         if args.save_settings:
             write_json(paths['config']/'linux.json',dict(prepared=str(prepared),build_dir=str(build),
-                save_root=str(saves),profile=profile,disable_mlaa=disable_mlaa))
+                save_root=str(saves),profile=profile,disable_mlaa=disable_mlaa,
+                render_scale=render_scale,fullscreen=fullscreen))
         print('Launching experimental Vulkan profile: '+profile+
-              ('; guest MLAA explicitly disabled' if disable_mlaa else ''),flush=True)
+              ('; guest MLAA explicitly disabled' if disable_mlaa else '')+
+              (f'; render scale {render_scale}x' if render_scale > 1 else ''),flush=True)
         return subprocess.run(command,cwd=prepared,env=env).returncode
     except (OSError,ValueError,KeyError,TypeError) as error:
         print('Native launch failed:',error,file=sys.stderr)
