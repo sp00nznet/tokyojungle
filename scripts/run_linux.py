@@ -21,7 +21,7 @@ def main(argv=None):
     parser.add_argument('--render-scale',type=int,choices=[1,2,3,4],default=None,
                         help='Render at 2x (2560x1440), 3x (3840x2160) or 4x (5120x2880) the PS3 resolution')
     parser.add_argument('--fps',type=int,choices=[30,60],default=None,
-                        help='60 lets the game return to its 60 fps mode (30 is the port default)')
+                        help='30 (default) holds the game in its 30 fps mode; 60 keeps its 60 fps mode')
     parser.add_argument('--fullscreen',action=argparse.BooleanOptionalAction,default=None,
                         help='Borderless full screen on the current display')
     parser.add_argument('--save-settings',action='store_true')
@@ -67,7 +67,7 @@ def main(argv=None):
         if disable_mlaa:
             plan['environment']['TJ_DISABLE_MLAA'] = '1'
             plan['environment']['PS3RECOMP_VK_POST_AA'] = 'fxaa'
-        for key in ('PS3RECOMP_VK_RENDER_SCALE','VK_DRAW_BATCH','PS3RECOMP_FULLSCREEN','TJ_FLIP_PROMOTE','TJ_FLIP30_LIMIT'):
+        for key in ('PS3RECOMP_VK_RENDER_SCALE','VK_DRAW_BATCH','PS3RECOMP_FULLSCREEN','TJ_FLIP_PROMOTE','TJ_FLIP30_LIMIT','TJ_FLIP_HOLD30'):
             if key in env:
                 plan['environment'][key] = env[key]
         if args.dry_run:

@@ -172,6 +172,9 @@ def clean_launch_environment(paths, prepared, saves, profile, disable_mlaa=False
         env['PS3RECOMP_FULLSCREEN'] = '1'
     if fps not in (30,60):
         raise ValueError('fps must be 30 or 60')
+    if fps == 30:
+        # The game would otherwise switch itself between 60 and 30.
+        env['TJ_FLIP_HOLD30'] = '1'
     if fps == 60:
         # The game drops to 30 fps on a missed frame and returns to 60 only on
         # a signal this port's FIFO never gave; supply it, and drop to 30 only
