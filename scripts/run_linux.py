@@ -34,7 +34,7 @@ def main(argv=None):
             raise ValueError('Save path exceeds the runtime 1023-byte limit')
         for path in paths.values():
             separate_code(path,prepared)
-        profile = args.profile or settings.get('profile','strict-vulkan')
+        profile = args.profile or settings.get('profile','development')
         disable_mlaa = args.disable_mlaa if args.disable_mlaa is not None else settings.get('disable_mlaa',False)
         env = clean_launch_environment(paths,prepared,saves,profile,disable_mlaa)
         receipt = read_json(build/RECEIPT)
