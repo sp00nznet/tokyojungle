@@ -20,6 +20,8 @@ def main(argv=None):
                         help='Explicit development workaround; disables guest MLAA')
     parser.add_argument('--render-scale',type=int,choices=[1,2,3,4],default=None,
                         help='Render at 2x (2560x1440), 3x (3840x2160) or 4x (5120x2880) the PS3 resolution')
+    parser.add_argument('--fps',type=int,choices=[30,60],default=None,
+                        help='60 lets the game return to its 60 fps mode (30 is the port default)')
     parser.add_argument('--fullscreen',action=argparse.BooleanOptionalAction,default=None,
                         help='Borderless full screen on the current display')
     parser.add_argument('--save-settings',action='store_true')
@@ -42,7 +44,8 @@ def main(argv=None):
         disable_mlaa = args.disable_mlaa if args.disable_mlaa is not None else settings.get('disable_mlaa',False)
         render_scale = args.render_scale if args.render_scale is not None else settings.get('render_scale',1)
         fullscreen = args.fullscreen if args.fullscreen is not None else settings.get('fullscreen',False)
-        env = clean_launch_environment(paths,prepared,saves,profile,disable_mlaa,render_scale,fullscreen)
+        fps = args.fps if args.fps is not None else settings.get('fps',30)
+        env = clean_launch_environment(paths,prepared,saves,profile,disable_mlaa,render_scale,fullscreen,fps)
         receipt = read_json(build/RECEIPT)
         binary = build/'tokyojungle'
         if (receipt.get('schema') != 1 or receipt.get('elf_sha256') != EU_ELF_SHA
@@ -64,7 +67,7 @@ def main(argv=None):
         if disable_mlaa:
             plan['environment']['TJ_DISABLE_MLAA'] = '1'
             plan['environment']['PS3RECOMP_VK_POST_AA'] = 'fxaa'
-        for key in ('PS3RECOMP_VK_RENDER_SCALE','VK_DRAW_BATCH','PS3RECOMP_FULLSCREEN'):
+        for key in ('PS3RECOMP_VK_RENDER_SCALE','VK_DRAW_BATCH','PS3RECOMP_FULLSCREEN','TJ_FLIP_PROMOTE','TJ_FLIP30_LIMIT'):
             if key in env:
                 plan['environment'][key] = env[key]
         if args.dry_run:
@@ -74,10 +77,11 @@ def main(argv=None):
         if args.save_settings:
             write_json(paths['config']/'linux.json',dict(prepared=str(prepared),build_dir=str(build),
                 save_root=str(saves),profile=profile,disable_mlaa=disable_mlaa,
-                render_scale=render_scale,fullscreen=fullscreen))
+                render_scale=render_scale,fullscreen=fullscreen,fps=fps))
         print('Launching experimental Vulkan profile: '+profile+
               ('; guest MLAA explicitly disabled' if disable_mlaa else '')+
-              (f'; render scale {render_scale}x' if render_scale > 1 else ''),flush=True)
+              (f'; render scale {render_scale}x' if render_scale > 1 else '')+
+              ('; 60 fps mode' if fps == 60 else ''),flush=True)
         return subprocess.run(command,cwd=prepared,env=env).returncode
     except (OSError,ValueError,KeyError,TypeError) as error:
         print('Native launch failed:',error,file=sys.stderr)

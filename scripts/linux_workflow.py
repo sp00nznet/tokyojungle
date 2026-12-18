@@ -108,7 +108,7 @@ def load_settings(paths):
     if not path.exists():
         return {}
     settings = read_json(path)
-    typed = {'disable_mlaa','fullscreen','render_scale'}
+    typed = {'disable_mlaa','fullscreen','render_scale','fps'}
     if not isinstance(settings,dict) or set(settings)-({'prepared','build_dir','save_root','profile'}|typed):
         raise ValueError('Unsupported Linux launcher settings')
     if any(not isinstance(value,str) for key,value in settings.items() if key not in typed):
@@ -116,6 +116,8 @@ def load_settings(paths):
     for key in ('disable_mlaa','fullscreen'):
         if key in settings and not isinstance(settings[key],bool):
             raise ValueError(key+' setting must be boolean')
+    if 'fps' in settings and (type(settings['fps']) is not int or settings['fps'] not in (30,60)):
+        raise ValueError('fps setting must be 30 or 60')
     if 'render_scale' in settings and (type(settings['render_scale']) is not int or settings['render_scale'] not in RENDER_SCALES):
         raise ValueError('render_scale setting must be 1 to 4')
     return settings
@@ -131,7 +133,7 @@ def write_json(path, value):
 
 RENDER_SCALES = (1,2,3,4)
 
-def clean_launch_environment(paths, prepared, saves, profile, disable_mlaa=False, render_scale=1, fullscreen=False):
+def clean_launch_environment(paths, prepared, saves, profile, disable_mlaa=False, render_scale=1, fullscreen=False, fps=30):
     # Keep desktop session/driver discovery, never inherit game debug/bypass knobs or keys.
     keep = {'PATH','HOME','USER','LOGNAME','LANG','DISPLAY','WAYLAND_DISPLAY',
             'XAUTHORITY','XDG_RUNTIME_DIR','DBUS_SESSION_BUS_ADDRESS','TERM',
@@ -168,4 +170,12 @@ def clean_launch_environment(paths, prepared, saves, profile, disable_mlaa=False
         env['VK_DRAW_BATCH'] = '1'
     if fullscreen:
         env['PS3RECOMP_FULLSCREEN'] = '1'
+    if fps not in (30,60):
+        raise ValueError('fps must be 30 or 60')
+    if fps == 60:
+        # The game drops to 30 fps on a missed frame and returns to 60 only on
+        # a signal this port's FIFO never gave; supply it, and drop to 30 only
+        # when all of the last nine frames missed (LasVola's tested settings).
+        env['TJ_FLIP_PROMOTE'] = '1'
+        env['TJ_FLIP30_LIMIT'] = '9'
     return env
