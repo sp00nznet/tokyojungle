@@ -150,4 +150,6 @@ def clean_launch_environment(paths, prepared, saves, profile, disable_mlaa=False
         if profile != 'development':
             raise ValueError('--disable-mlaa requires the explicit development profile')
         env['TJ_DISABLE_MLAA'] = '1'
+        # Host FXAA on the GPU stands in for the skipped SPU MLAA.
+        env['PS3RECOMP_VK_POST_AA'] = 'fxaa'
     return env

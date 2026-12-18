@@ -57,6 +57,7 @@ def main(argv=None):
                          'PS3RECOMP_VKB_POLICY','PS3RECOMP_SPIRV_CACHE')})
         if disable_mlaa:
             plan['environment']['TJ_DISABLE_MLAA'] = '1'
+            plan['environment']['PS3RECOMP_VK_POST_AA'] = 'fxaa'
         if args.dry_run:
             print(json.dumps(plan,indent=2)); return 0
         for path in (*paths.values(),saves,paths['cache']/'spirv'):
